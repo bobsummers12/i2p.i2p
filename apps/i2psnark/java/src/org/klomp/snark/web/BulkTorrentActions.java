@@ -452,28 +452,20 @@ public final class BulkTorrentActions {
         return true;
     }
 
-    public static String toolbarButton(String action, String imgSrc, String title) {
-        return toolbarButton(action, imgSrc, title, null);
-    }
-
     /**
-     * @param visibleLabel short button text, or null to keep an icon-only control
+     * Text toolbar control. No icon and no asterisk badge, so it does not
+     * repeat the star already drawn in start_all.png and stop_all.png.
+     *
+     * @param label short visible text, also the accessible name
+     * @param title longer tooltip; falls back to the label
      */
-    public static String toolbarButton(String action, String imgSrc, String title, String visibleLabel) {
+    public static String toolbarButton(String action, String label, String title) {
+        String tip = (title != null && title.length() > 0) ? title : label;
         StringBuilder buf = new StringBuilder(256);
         buf.append("<button type=\"submit\" name=\"action\" value=\"").append(escapeHtml(action)).append("\"");
-        buf.append(" class=\"snarkBulkBtn\" title=\"").append(escapeHtml(title)).append("\"");
-        buf.append(" aria-label=\"").append(escapeHtml(title)).append("\"");
-        buf.append(" style=\"background:transparent;border:0;padding:0;margin:0 1px;cursor:pointer;vertical-align:middle;\">");
-        buf.append("<img src=\"").append(escapeHtml(imgSrc)).append("\" alt=\"\">");
-        buf.append("<span class=\"bulkStar\" aria-hidden=\"true\"");
-        buf.append(" style=\"color:#900;background:#fff;border:1px solid #000;font-weight:700;");
-        buf.append("font-size:12px;line-height:1;padding:0 2px;margin-left:1px;vertical-align:super;\">*</span>");
-        if (visibleLabel != null && visibleLabel.length() > 0) {
-            buf.append("<span class=\"snarkBulkLabel\"");
-            buf.append(" style=\"font-weight:bold;font-size:11px;margin-left:2px;vertical-align:middle;\">");
-            buf.append(escapeHtml(visibleLabel)).append("</span>");
-        }
+        buf.append(" class=\"snarkToolbarBtn\" title=\"").append(escapeHtml(tip)).append("\"");
+        buf.append(" aria-label=\"").append(escapeHtml(label)).append("\">");
+        buf.append(escapeHtml(label));
         buf.append("</button>");
         return buf.toString();
     }

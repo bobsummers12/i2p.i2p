@@ -731,55 +731,11 @@ public class I2PSnarkServlet extends BasicServlet {
         if (_manager.isStopping()) {
             out.write("&nbsp;");
         } else if (_manager.util().connected()) {
-            if (isDegraded)
-                out.write("<a href=\"" + _contextPath + "/?action=StopAll&amp;nonce=" + xnonce + "\"><img title=\"");
-            else {
-                // http://www.onenaught.com/posts/382/firefox-4-change-input-type-image-only-submits-x-and-y-not-name
-                //out.write("<input type=\"image\" name=\"action\" value=\"StopAll\" title=\"");
-                out.write("<input type=\"image\" name=\"action_StopAll\" value=\"foo\" title=\"");
-            }
-            out.write(_t("Stop all torrents and the I2P tunnel"));
-            out.write("\" src=\"" + _imgPath + "stop_all.png\" alt=\"");
-            out.write(_t("Stop All"));
-            out.write("\">");
-            if (isDegraded)
-                out.write("</a>");
-            for (Snark s : snarks) {
-                if (s.isStopped()) {
-                    // show startall too
-                    if (isDegraded)
-                        out.write("<a href=\"" + _contextPath + "/?action=StartAll&amp;nonce=" + xnonce + "\"><img title=\"");
-                    else
-                        out.write("<input type=\"image\" name=\"action_StartAll\" value=\"foo\" title=\"");
-                    out.write(_t("Start all stopped torrents"));
-                    out.write("\" src=\"" + _imgPath + "start_all.png\" alt=\"");
-                    out.write(_t("Start All"));
-                    out.write("\">");
-                    if (isDegraded)
-                        out.write("</a>");
-                    break;
-                }
-            }
+            writeHeaderToolbar(out, true);
         } else if ((!_manager.util().isConnecting()) && !snarks.isEmpty()) {
-            if (isDegraded)
-                out.write("<a href=\"" + _contextPath + "/?action=StartAll&amp;nonce=" + xnonce + "\"><img title=\"");
-            else
-                out.write("<input type=\"image\" name=\"action_StartAll\" value=\"foo\" title=\"");
-            out.write(_t("Start all torrents and the I2P tunnel"));
-            out.write("\" src=\"" + _imgPath + "start_all.png\" alt=\"");
-            out.write(_t("Start All"));
-            out.write("\">");
-            if (isDegraded)
-                out.write("</a>");
+            writeHeaderToolbar(out, false);
         } else {
             out.write("&nbsp;");
-        }
-        // Stop-seeding and remove-all sit beside Start All / Stop All.
-        // They submit this form with POST. They are not GET links.
-        if (!_manager.isStopping() &&
-            (_manager.util().connected() ||
-             (!_manager.util().isConnecting() && !snarks.isEmpty()))) {
-            writeBulkToolbar(out);
         }
         out.write("</th></tr>\n" +
                   "</thead>\n");
@@ -5167,18 +5123,26 @@ public class I2PSnarkServlet extends BasicServlet {
     }
 
     /**
-     *  Toolbar buttons beside Start All / Stop All.
-     *  Icons are the theme's existing stop-all and remove icons, plus a visible star.
+     *  Header actions, in order: Start all, Stop all (when connected),
+     *  Stop all seeding, Remove stopped. Text buttons, POST only.
+     *  @param showStopAll true when the I2P tunnel is up
      *  @since 2.14.1 custom build
      */
-    private void writeBulkToolbar(PrintWriter out) {
+    private void writeHeaderToolbar(PrintWriter out, boolean showStopAll) {
+        String startTip = showStopAll
+            ? _t("Start all stopped torrents")
+            : _t("Start all torrents and the I2P tunnel");
+        out.write(BulkTorrentActions.toolbarButton("StartAll", _t("Start all"), startTip));
+        if (showStopAll) {
+            out.write(BulkTorrentActions.toolbarButton("StopAll", _t("Stop all"),
+                _t("Stop all torrents and the I2P tunnel")));
+        }
         out.write(BulkTorrentActions.toolbarButton(BulkTorrentActions.ACTION_STOP,
-            _imgPath + "stop_all.png",
+            _t("Stop all seeding"),
             _t("Stop all seeding torrents. Only running completed torrents are stopped. Incomplete downloads keep running. Downloaded files are not deleted. Asks for confirmation.")));
         out.write(BulkTorrentActions.toolbarButton(BulkTorrentActions.ACTION_REMOVE,
-            _imgPath + "remove.png",
-            _t("Remove stopped torrents. Only torrents that are already stopped, and that have a .torrent file, are removed. Running, seeding, downloading, stalled, rechecking, starting, and allocating torrents are left alone. Magnets and torrent fetches are left alone. Downloaded files and partial data directories are not deleted. Asks for confirmation."),
-            _t("Remove stopped torrents")));
+            _t("Remove stopped"),
+            _t("Remove stopped torrents. Only torrents that are already stopped, and that have a .torrent file, are removed. Running, seeding, downloading, stalled, rechecking, starting, and allocating torrents are left alone. Magnets and torrent fetches are left alone. Downloaded files and partial data directories are not deleted. Asks for confirmation.")));
     }
 
     /**

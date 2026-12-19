@@ -3382,24 +3382,32 @@ th a img {
      background-size: 14px auto !important;
 }
 
-/* Bulk stop-seeding and remove-all. Icons stay the theme images; the star marks the new actions. */
-button.snarkBulkBtn {
-     background: transparent;
-     border: 0;
-     padding: 0;
-     margin: 0 1px;
-     cursor: pointer;
+/* Header actions: Start all, Stop all, Stop all seeding, Remove stopped. */
+th.snarkTorrentAction {
      vertical-align: middle;
 }
-button.snarkBulkBtn:focus {
+button.snarkToolbarBtn {
+     display: inline-block;
+     vertical-align: middle;
+     margin: 1px 3px;
+     padding: 3px 8px;
+     font: inherit;
+     font-size: 11px;
+     font-weight: bold;
+     line-height: 1.2;
+     white-space: nowrap;
+     color: #f3e9c8;
+     background: #2a2430;
+     border: 1px solid #b9a48a;
+     border-radius: 3px;
+     cursor: pointer;
+}
+button.snarkToolbarBtn:hover,
+button.snarkToolbarBtn:focus {
+     color: #fff;
+     border-color: #f60;
      outline: 2px solid #f60;
      outline-offset: 1px;
-}
-button.snarkBulkBtn .snarkBulkLabel {
-     font-weight: bold;
-     font-size: 11px;
-     margin-left: 2px;
-     vertical-align: middle;
 }
 form.snarkBulkConfirm {
      background: #fff;

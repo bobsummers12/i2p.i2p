@@ -64,7 +64,7 @@ public class BulkTorrentActionsTest {
         check("a callback failure is reported and later torrents still update", callbackFailure());
         check("a confirmation token for the other action does not apply", wrongActionToken());
         check("a metadata symlink to the payload is not deleted", symlinkDoesNotDeletePayload());
-        check("toolbar and confirm markup are POST, labeled, and show a star", markup());
+        check("toolbar labels are Start all, Stop all, Stop all seeding, and Remove stopped", markup());
     }
 
     private boolean seedingSelector() {
@@ -572,30 +572,40 @@ public class BulkTorrentActionsTest {
     }
 
     private boolean markup() {
+        String start = BulkTorrentActions.toolbarButton("StartAll", "Start all", "Start all stopped torrents");
+        String stopAll = BulkTorrentActions.toolbarButton("StopAll", "Stop all", "Stop all torrents and the I2P tunnel");
         String stop = BulkTorrentActions.toolbarButton(
-            BulkTorrentActions.ACTION_STOP, "/themes/dark/images/stop_all.png",
+            BulkTorrentActions.ACTION_STOP, "Stop all seeding",
             "Stop all seeding torrents. Downloaded files are not deleted.");
         String remove = BulkTorrentActions.toolbarButton(
-            BulkTorrentActions.ACTION_REMOVE, "/themes/dark/images/remove.png",
-            "Remove stopped torrents. Downloaded files and partial data directories are not deleted.",
-            "Remove stopped torrents");
+            BulkTorrentActions.ACTION_REMOVE, "Remove stopped",
+            "Remove stopped torrents. Downloaded files and partial data directories are not deleted.");
         String form = BulkTorrentActions.confirmForm(
             BulkTorrentActions.ACTION_REMOVE, "99", "SNA1",
             "Remove stopped torrents? Data <kept> & will not be deleted.",
             "Confirm", "Cancel");
-        return stop.contains("type=\"submit\"")
+        String bar = start + stopAll + stop + remove;
+        return start.contains("type=\"submit\"")
+            && start.contains("value=\"StartAll\"")
+            && start.contains("Start all")
+            && stopAll.contains("value=\"StopAll\"")
+            && stopAll.contains(">Stop all<")
+            && stop.contains("type=\"submit\"")
             && stop.contains("value=\"StopSeeding\"")
-            && stop.contains("stop_all.png")
-            && stop.contains(">*</span>")
-            && stop.contains("aria-label=")
+            && stop.contains("Stop all seeding")
+            && stop.contains("aria-label=\"Stop all seeding\"")
             && stop.contains("title=")
             && !stop.contains("href=")
-            && remove.contains("remove.png")
+            && !stop.contains("bulkStar")
+            && !stop.contains("*")
+            && !stop.contains("stop_all.png")
             && remove.contains("value=\"RemoveStopped\"")
-            && remove.contains("Remove stopped torrents")
+            && remove.contains("Remove stopped")
             && !remove.contains("Remove all")
-            && remove.contains(">*</span>")
+            && !remove.contains("bulkStar")
+            && !remove.contains("*")
             && !remove.contains("href=")
+            && !bar.contains("start_all.png")
             && form.contains("method=\"POST\"")
             && !form.contains("method=\"GET\"")
             && !form.contains("href=")
