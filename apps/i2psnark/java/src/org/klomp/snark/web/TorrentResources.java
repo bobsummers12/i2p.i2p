@@ -7,6 +7,7 @@ package org.klomp.snark.web;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
 import java.util.List;
 
 /**
@@ -18,11 +19,17 @@ public final class TorrentResources {
 
     public static final class Registered {
         public final String baseName;
+        public final String metaName;
         public final File dataBase;
         public final File torrentFile;
 
         public Registered(String baseName, File dataBase, File torrentFile) {
+            this(baseName, baseName, dataBase, torrentFile);
+        }
+
+        public Registered(String baseName, String metaName, File dataBase, File torrentFile) {
             this.baseName = baseName;
+            this.metaName = metaName;
             this.dataBase = dataBase;
             this.torrentFile = torrentFile;
         }
@@ -31,16 +38,32 @@ public final class TorrentResources {
     private TorrentResources() {}
 
     /**
+     * Decode a request path when it is still percent-encoded.
+     * A name that merely contains '%' is left unchanged if decoding fails.
+     */
+    public static String decodePath(String path) {
+        if (path == null || path.indexOf('%') < 0)
+            return path;
+        try {
+            String decoded = new URI(path).getPath();
+            return decoded != null ? decoded : path;
+        } catch (Exception e) {
+            return path;
+        }
+    }
+
+    /**
      * @param pathInContext request path beginning with /
      * @return the registered file or directory, or null if the path is not a
      *         registered torrent resource or escapes that torrent
      */
     public static File resolve(String pathInContext, List<Registered> torrents) {
-        if (pathInContext == null || torrents == null || !pathInContext.startsWith("/"))
+        String path = decodePath(pathInContext);
+        if (path == null || torrents == null || !path.startsWith("/"))
             return null;
-        if (pathInContext.indexOf("..") >= 0 || pathInContext.indexOf('\\') >= 0)
+        if (path.indexOf('\\') >= 0 || hasDotDotSegment(path))
             return null;
-        String rel = pathInContext.substring(1);
+        String rel = path.substring(1);
         if (rel.endsWith("/"))
             rel = rel.substring(0, rel.length() - 1);
         if (rel.length() == 0)
@@ -55,6 +78,8 @@ public final class TorrentResources {
         }
         if (top.length() == 0 || top.equals(".") || top.equals(".."))
             return null;
+        if (child.length() > 0 && hasDotDotSegment("/" + child))
+            return null;
 
         if (child.length() == 0 && top.toLowerCase().endsWith(".torrent")) {
             File torrent = torrentNamed(top, torrents);
@@ -62,14 +87,7 @@ public final class TorrentResources {
                 return torrent;
         }
 
-        Registered match = null;
-        for (int i = 0; i < torrents.size(); i++) {
-            Registered reg = torrents.get(i);
-            if (reg != null && top.equals(reg.baseName)) {
-                match = reg;
-                break;
-            }
-        }
+        Registered match = find(top, torrents);
         if (match == null || match.dataBase == null)
             return null;
         File target = child.length() == 0 ? match.dataBase : new File(match.dataBase, child);
@@ -83,21 +101,45 @@ public final class TorrentResources {
      * data directory yet, such as a magnet.
      */
     public static boolean isRegisteredDetails(String pathInContext, List<Registered> torrents) {
-        if (pathInContext == null || torrents == null || !pathInContext.startsWith("/"))
+        String path = decodePath(pathInContext);
+        if (path == null || torrents == null || !path.startsWith("/"))
             return false;
-        if (pathInContext.indexOf("..") >= 0)
+        if (hasDotDotSegment(path))
             return false;
-        String rel = pathInContext.substring(1);
+        String rel = path.substring(1);
         if (rel.endsWith("/"))
             rel = rel.substring(0, rel.length() - 1);
         if (rel.length() == 0 || rel.indexOf('/') >= 0)
             return false;
-        for (int i = 0; i < torrents.size(); i++) {
-            Registered reg = torrents.get(i);
-            if (reg != null && rel.equals(reg.baseName) && reg.dataBase == null)
-                return true;
+        Registered match = find(rel, torrents);
+        return match != null && match.dataBase == null;
+    }
+
+    /** True when any slash-separated segment is exactly ".." or ".". */
+    public static boolean hasDotDotSegment(String path) {
+        if (path == null)
+            return false;
+        int start = 0;
+        for (int i = 0; i <= path.length(); i++) {
+            if (i == path.length() || path.charAt(i) == '/') {
+                String segment = path.substring(start, i);
+                if (segment.equals("..") || segment.equals("."))
+                    return true;
+                start = i + 1;
+            }
         }
         return false;
+    }
+
+    private static Registered find(String top, List<Registered> torrents) {
+        for (int i = 0; i < torrents.size(); i++) {
+            Registered reg = torrents.get(i);
+            if (reg == null)
+                continue;
+            if (top.equals(reg.baseName) || top.equals(reg.metaName))
+                return reg;
+        }
+        return null;
     }
 
     private static File torrentNamed(String fileName, List<Registered> torrents) {

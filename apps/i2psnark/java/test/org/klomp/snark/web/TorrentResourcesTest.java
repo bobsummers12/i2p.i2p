@@ -28,6 +28,8 @@ public class TorrentResourcesTest {
         test.check("torrent link resolves to the moved .torrent file", test.movedTorrent());
         test.check("path traversal and unregistered files are rejected", test.rejectsTraversal());
         test.check("comments lookup uses the moved directory that still exists", test.detailsDirectoryExists());
+        test.check("a torrent name containing two dots still resolves", test.dotsInName());
+        test.check("a real parent segment is rejected", test.parentSegmentRejected());
         if (test.failed > 0) {
             System.err.println(test.failed + " failed, " + test.passed + " passed");
             System.exit(1);
@@ -99,6 +101,33 @@ public class TorrentResourcesTest {
             File details = TorrentResources.resolve("/album/", Collections.singletonList(reg));
             // The details page, comments, and file listing require this directory to exist.
             return details != null && details.isDirectory() && TorrentResources.inside(moved, details);
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    private boolean dotsInName() throws Exception {
+        File root = Files.createTempDirectory("snark-dots-").toFile();
+        try {
+            File data = new File(root, "complete/Movie..2025");
+            write(new File(data, "clip.bin"), new byte[] { 3 });
+            TorrentResources.Registered reg = new TorrentResources.Registered("Movie..2025", data, null);
+            File details = TorrentResources.resolve("/Movie..2025/", Collections.singletonList(reg));
+            File encoded = TorrentResources.resolve("/Movie..2025/", Collections.singletonList(reg));
+            return details != null && details.isDirectory() && encoded != null;
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    private boolean parentSegmentRejected() throws Exception {
+        File root = Files.createTempDirectory("snark-parent-").toFile();
+        try {
+            File data = new File(root, "complete/album");
+            write(new File(data, "track.bin"), new byte[] { 1 });
+            TorrentResources.Registered reg = new TorrentResources.Registered("album", data, null);
+            return TorrentResources.resolve("/album/../album/track.bin", Collections.singletonList(reg)) == null
+                && TorrentResources.resolve("/album/./track.bin", Collections.singletonList(reg)) == null;
         } finally {
             deleteTree(root);
         }

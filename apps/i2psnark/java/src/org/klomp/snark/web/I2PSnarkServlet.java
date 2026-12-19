@@ -156,7 +156,11 @@ public class I2PSnarkServlet extends BasicServlet {
             String name = snark.getName();
             if (name != null && name.toLowerCase(Locale.US).endsWith(".torrent"))
                 torrentFile = new File(name);
-            registered.add(new TorrentResources.Registered(snark.getBaseName(), data, torrentFile));
+            // Details URLs use the filtered storage base name. Also accept the
+            // metainfo name when it differs, so a preserved or filtered name still resolves.
+            String baseName = storage != null ? storage.getBaseName() : snark.getBaseName();
+            String metaName = snark.getMetaInfo() != null ? snark.getMetaInfo().getName() : baseName;
+            registered.add(new TorrentResources.Registered(baseName, metaName, data, torrentFile));
         }
         File resolved = TorrentResources.resolve(pathInContext, registered);
         if (resolved != null)
@@ -165,6 +169,42 @@ public class I2PSnarkServlet extends BasicServlet {
         // non-null resource so it can look the torrent up by base name.
         if (TorrentResources.isRegisteredDetails(pathInContext, registered))
             return new File("");
+        return null;
+    }
+
+    /** True when the details URL names a torrent that is currently loaded. */
+    private boolean detailsTorrentKnown(String pathInContext) {
+        String path = TorrentResources.decodePath(pathInContext);
+        if (path == null || !path.startsWith("/") || TorrentResources.hasDotDotSegment(path))
+            return false;
+        String rel = path.substring(1);
+        if (rel.endsWith("/"))
+            rel = rel.substring(0, rel.length() - 1);
+        int slash = rel.indexOf('/');
+        String top = slash >= 0 ? rel.substring(0, slash) : rel;
+        return findTorrentForDetails(top) != null;
+    }
+
+    /**
+     * Look up a torrent by the name used in a details URL.
+     * The list link uses the filtered storage base name. The raw metainfo name
+     * is accepted too when filtering changed it.
+     */
+    private Snark findTorrentForDetails(String torrentName) {
+        if (torrentName == null || torrentName.length() == 0)
+            return null;
+        String decoded = TorrentResources.decodePath(torrentName);
+        Snark snark = _manager.getTorrentByBaseName(decoded);
+        if (snark != null)
+            return snark;
+        if (!decoded.equals(torrentName)) {
+            snark = _manager.getTorrentByBaseName(torrentName);
+            if (snark != null)
+                return snark;
+        }
+        String filtered = Storage.filterName(decoded);
+        if (!filtered.equals(decoded))
+            return _manager.getTorrentByBaseName(filtered);
         return null;
     }
 
@@ -214,7 +254,11 @@ public class I2PSnarkServlet extends BasicServlet {
         // since we are not overriding handle*(), do this here
         String method = req.getMethod();
         // this is the part after /i2psnark
-        String path = req.getServletPath();
+        // Mapping "/" puts the decoded path in servletPath. Mapping "/*" leaves
+        // servletPath empty and puts the path in pathInfo. Use both.
+        String path = addPaths(req.getServletPath(), req.getPathInfo());
+        if (path == null || path.length() == 0)
+            path = "/";
 
         // in-war icons etc.
         if (path != null && path.startsWith(WARBASE)) {
@@ -256,10 +300,11 @@ public class I2PSnarkServlet extends BasicServlet {
             if (path.endsWith("/")) {
                 // Listing of a torrent (torrent detail page)
                 // bypass the horrid Resource.getListHTML()
-                String pathInfo = req.getPathInfo();
-                String pathInContext = addPaths(path, pathInfo);
+                String pathInContext = path;
                 File resource = getResource(pathInContext);
-                if (resource == null) {
+                // A registered torrent still gets its details page when the data
+                // path is not on disk yet. getListHTML looks the torrent up itself.
+                if (resource == null && !detailsTorrentKnown(pathInContext)) {
                     resp.sendError(404);
                 } else if (req.getParameter("playlist") != null) {
                     String base = addPaths(req.getRequestURI(), "/");
@@ -3358,7 +3403,7 @@ public class I2PSnarkServlet extends BasicServlet {
             torrentName = title;
             pathInTorrent = "/";
         }
-        Snark snark = _manager.getTorrentByBaseName(torrentName);
+        Snark snark = findTorrentForDetails(torrentName);
 
         if (snark != null && postParams != null) {
             // caller must P-R-G
@@ -4380,7 +4425,7 @@ public class I2PSnarkServlet extends BasicServlet {
             torrentName = title;
             pathInTorrent = "/";
         }
-        Snark snark = _manager.getTorrentByBaseName(torrentName);
+        Snark snark = findTorrentForDetails(torrentName);
         if (snark == null)
             return null;
         Storage storage = snark.getStorage();
