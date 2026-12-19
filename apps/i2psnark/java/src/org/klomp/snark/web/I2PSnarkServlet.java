@@ -1111,6 +1111,11 @@ public class I2PSnarkServlet extends BasicServlet {
                 _manager.addMessage(_t("No write permissions for data directory") + ": " + dd);
                 return;
             }
+            File torrentDir = _manager.getTorrentStoreDir();
+            if (!torrentDir.canWrite()) {
+                _manager.addMessage(_t("No write permissions for data directory") + ": " + torrentDir);
+                return;
+            }
             String contentType = req.getContentType();
             RequestWrapper reqw = new RequestWrapper(req);
             String newURL = reqw.getParameter("nofilter_newURL");
@@ -1118,11 +1123,11 @@ public class I2PSnarkServlet extends BasicServlet {
             if (newFile != null && newFile.trim().length() > 0) {
                 if (!newFile.endsWith(".torrent"))
                     newFile += ".torrent";
-                File local = new File(dd, newFile);
+                File local = new File(torrentDir, newFile);
                 String newFile2 = Storage.filterName(newFile);
                 File local2;
                 if (!newFile.equals(newFile2)) {
-                    local2 = new File(dd, newFile2);
+                    local2 = new File(torrentDir, newFile2);
                 } else {
                     local2 = null;
                 }
@@ -1271,7 +1276,7 @@ public class I2PSnarkServlet extends BasicServlet {
                             // check for dup file name
                             String originalName = Storage.filterName(name);
                             name = originalName + ".torrent";
-                            File torrentFile = new File(dd, name);
+                            File torrentFile = new File(torrentDir, name);
                             String canonical = torrentFile.getCanonicalPath();
                             if (torrentFile.exists()) {
                                 if (_manager.getTorrent(canonical) != null)
@@ -1469,10 +1474,15 @@ public class I2PSnarkServlet extends BasicServlet {
             // commentsName is filtered in SnarkManager.updateConfig()
             String commentsName = req.getParameter("nofilter_commentsName");
             boolean collapsePanels = req.getParameter("collapsePanels") != null;
+            boolean moveCompleted = req.getParameter("moveCompleted") != null;
+            String completeDir = req.getParameter("nofilter_completeDir");
+            String torrentDownloadDir = req.getParameter("nofilter_torrentDownloadDir");
+            String torrentDoneDir = req.getParameter("nofilter_torrentDoneDir");
             _manager.updateConfig(dataDir, filesPublic, autoStart, smartSort, refreshDel, startupDel, pageSize,
                                   seedPct, eepHost, eepPort, i2cpHost, i2cpPort, i2cpOpts,
                                   upLimit, upBW, downBW, useOpenTrackers, useDHT, theme,
                                   lang, ratings, comments, commentsName, collapsePanels);
+            _manager.updateFolderConfig(moveCompleted, completeDir, torrentDownloadDir, torrentDoneDir);
             // update servlet
             try {
                 setResourceBase(_manager.getDataDir());
@@ -1585,7 +1595,7 @@ public class I2PSnarkServlet extends BasicServlet {
                         Storage s = new Storage(_manager.util(), baseFile, announceURL, announceList, null, isPrivate, null);
                         s.close(); // close the files... maybe need a way to pass this Storage to addTorrent rather than starting over
                         MetaInfo info = s.getMetaInfo();
-                        File torrentFile = new File(_manager.getDataDir(), s.getBaseName() + ".torrent");
+                        File torrentFile = new File(_manager.getTorrentStoreDir(), s.getBaseName() + ".torrent");
                         // FIXME is the storage going to stay around thanks to the info reference?
                         // now add it, but don't automatically start it
                         boolean ok = _manager.addTorrent(info, s.getBitField(), torrentFile.getAbsolutePath(), baseFile, true);
@@ -2570,7 +2580,7 @@ public class I2PSnarkServlet extends BasicServlet {
         out.write("\"></td></tr>\n");
 
         out.write("<tr><td>&nbsp;<td><span class=\"snarkAddInfo\">");
-        File dir = _manager.getDataDir();
+        File dir = _manager.getTorrentStoreDir();
         out.write(_t("You can also copy .torrent files to: {0}.", "<code>" + dir.getAbsolutePath() + "</code>"));
         out.write(' ');
         out.write(_t("Removing a .torrent will cause it to stop."));
@@ -2690,6 +2700,31 @@ public class I2PSnarkServlet extends BasicServlet {
         out.write(_t("Directory where torrents and downloaded/shared files are stored"));
         out.write("\" value=\"" +
                   DataHelper.escapeHTML(dataDir) + "\" spellcheck=\"false\"></td>\n" +
+
+                  "<tr><td><label for=\"moveCompleted\">");
+        out.write(_t("Move completed torrents to a new folder"));
+        out.write(":</label><td colspan=\"2\"><input type=\"checkbox\" class=\"optbox\" name=\"moveCompleted\" id=\"moveCompleted\" value=\"true\" "
+                  + (_manager.shouldMoveCompleted() ? "checked " : "")
+                  + "title=\"");
+        out.write(_t("When a download finishes, move its files to the completed-data folder and keep seeding from there"));
+        out.write("\" > <input name=\"nofilter_completeDir\" size=\"60\" value=\""
+                  + DataHelper.escapeHTML(_manager.getCompleteDirPath()) + "\" spellcheck=\"false\"></td>\n" +
+
+                  "<tr><td>");
+        out.write(_t("Downloading .torrent folder"));
+        out.write(":<td colspan=\"2\"><input name=\"nofilter_torrentDownloadDir\" size=\"80\" value=\""
+                  + DataHelper.escapeHTML(_manager.getTorrentDownloadDirPath()) + "\" spellcheck=\"false\""
+                  + " title=\"");
+        out.write(_t("Folder watched for new .torrent files. Leave blank to keep .torrent files in the data directory."));
+        out.write("\"></td>\n" +
+
+                  "<tr><td>");
+        out.write(_t("Completed .torrent folder"));
+        out.write(":<td colspan=\"2\"><input name=\"nofilter_torrentDoneDir\" size=\"80\" value=\""
+                  + DataHelper.escapeHTML(_manager.getTorrentDoneDirPath()) + "\" spellcheck=\"false\""
+                  + " title=\"");
+        out.write(_t("When a torrent finishes, move its .torrent file here. Leave blank to leave the .torrent file where it is."));
+        out.write("\"></td>\n" +
 
                   "<tr><td><label for=\"filesPublic\">");
         out.write(_t("Files readable by all"));

@@ -518,6 +518,16 @@ public class Snark
     }
 
     /**
+     *  Update the .torrent path after the file is moved to another folder.
+     *  Does not move the file.
+     *  @since 2.14.1 custom build
+     */
+    public void setTorrentFile(String path) {
+        if (path != null && path.length() > 0)
+            torrent = path;
+    }
+
+    /**
      *  @return base name of torrent [filtered version of getMetaInfo.getName()], or a fake name if in magnet mode
      *  @since 0.8.4
      */
