@@ -65,6 +65,8 @@ public class BulkTorrentActionsTest {
         check("a confirmation token for the other action does not apply", wrongActionToken());
         check("a metadata symlink to the payload is not deleted", symlinkDoesNotDeletePayload());
         check("toolbar labels are Start all, Stop all, Stop all seeding, and Remove stopped", markup());
+        check("header buttons stay visible while connecting, stopping, or disconnected with torrents",
+              headerVisibility());
     }
 
     private boolean seedingSelector() {
@@ -569,6 +571,33 @@ public class BulkTorrentActionsTest {
         } finally {
             deleteTree(root);
         }
+    }
+
+    private boolean headerVisibility() {
+        // Adding torrents opens the tunnel. isConnecting() is true until it is up.
+        boolean addingWhileConnecting = BulkTorrentActions.showHeaderToolbar(false, true, false, true);
+        // Stop all sets isStopping() and leaves the tunnel up for about a minute.
+        boolean afterStopAllStillConnected = BulkTorrentActions.showHeaderToolbar(true, false, true, true);
+        boolean afterStopAllDisconnected = BulkTorrentActions.showHeaderToolbar(false, false, false, true);
+        boolean stoppingAndConnecting = BulkTorrentActions.showHeaderToolbar(false, true, true, true);
+        boolean connectedEmpty = BulkTorrentActions.showHeaderToolbar(true, false, false, false);
+        boolean idleEmpty = BulkTorrentActions.showHeaderToolbar(false, false, false, false);
+        boolean connectingEmpty = BulkTorrentActions.showHeaderToolbar(false, true, false, false);
+        String bar = BulkTorrentActions.toolbarButton("StartAll", "Start all", "Start all stopped torrents")
+            + BulkTorrentActions.toolbarButton("StopAll", "Stop all", "Stop all torrents and the I2P tunnel")
+            + BulkTorrentActions.toolbarButton(BulkTorrentActions.ACTION_STOP, "Stop all seeding", "Stop all seeding")
+            + BulkTorrentActions.toolbarButton(BulkTorrentActions.ACTION_REMOVE, "Remove stopped", "Remove stopped torrents");
+        return addingWhileConnecting
+            && afterStopAllStillConnected
+            && afterStopAllDisconnected
+            && stoppingAndConnecting
+            && connectedEmpty
+            && !idleEmpty
+            && !connectingEmpty
+            && bar.contains("value=\"StartAll\"")
+            && bar.contains("value=\"StopAll\"")
+            && bar.contains("value=\"StopSeeding\"")
+            && bar.contains("value=\"RemoveStopped\"");
     }
 
     private boolean markup() {

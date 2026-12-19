@@ -728,12 +728,14 @@ public class I2PSnarkServlet extends BasicServlet {
         }
         out.write("</th>\n<th class=\"snarkTorrentAction\" align=\"center\">");
 
-        if (_manager.isStopping()) {
-            out.write("&nbsp;");
-        } else if (_manager.util().connected()) {
-            writeHeaderToolbar(out, true);
-        } else if ((!_manager.util().isConnecting()) && !snarks.isEmpty()) {
-            writeHeaderToolbar(out, false);
+        // Do not hide the header while Stop all is closing the tunnel, or while
+        // a torrent add is still connecting. Those states used to blank this cell.
+        boolean torrentsLoaded = !_manager.getTorrents().isEmpty();
+        if (BulkTorrentActions.showHeaderToolbar(_manager.util().connected(),
+                                                 _manager.util().isConnecting(),
+                                                 _manager.isStopping(),
+                                                 torrentsLoaded)) {
+            writeHeaderToolbar(out, _manager.util().connected());
         } else {
             out.write("&nbsp;");
         }
@@ -5123,20 +5125,19 @@ public class I2PSnarkServlet extends BasicServlet {
     }
 
     /**
-     *  Header actions, in order: Start all, Stop all (when connected),
-     *  Stop all seeding, Remove stopped. Text buttons, POST only.
-     *  @param showStopAll true when the I2P tunnel is up
+     *  Header actions, in order: Start all, Stop all, Stop all seeding,
+     *  Remove stopped. Text buttons, POST only. All four stay rendered
+     *  while connecting, stopping, or disconnected with torrents loaded.
+     *  @param connected true when the I2P tunnel is up
      *  @since 2.14.1 custom build
      */
-    private void writeHeaderToolbar(PrintWriter out, boolean showStopAll) {
-        String startTip = showStopAll
+    private void writeHeaderToolbar(PrintWriter out, boolean connected) {
+        String startTip = connected
             ? _t("Start all stopped torrents")
             : _t("Start all torrents and the I2P tunnel");
         out.write(BulkTorrentActions.toolbarButton("StartAll", _t("Start all"), startTip));
-        if (showStopAll) {
-            out.write(BulkTorrentActions.toolbarButton("StopAll", _t("Stop all"),
-                _t("Stop all torrents and the I2P tunnel")));
-        }
+        out.write(BulkTorrentActions.toolbarButton("StopAll", _t("Stop all"),
+            _t("Stop all torrents and the I2P tunnel")));
         out.write(BulkTorrentActions.toolbarButton(BulkTorrentActions.ACTION_STOP,
             _t("Stop all seeding"),
             _t("Stop all seeding torrents. Only running completed torrents are stopped. Incomplete downloads keep running. Downloaded files are not deleted. Asks for confirmation.")));

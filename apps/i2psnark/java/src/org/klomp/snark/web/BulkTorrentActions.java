@@ -197,6 +197,18 @@ public final class BulkTorrentActions {
             && entry.storageComplete;
     }
 
+    /**
+     * Header buttons stay visible while the tunnel is connecting, while
+     * Stop all is waiting to close the tunnel, and while torrents are loaded
+     * but disconnected. Those states used to replace the whole toolbar with
+     * a blank cell. Stopping and connecting are accepted so callers can pass
+     * the live flags; they do not hide the buttons.
+     */
+    public static boolean showHeaderToolbar(boolean connected, boolean connecting,
+                                            boolean stopping, boolean torrentsLoaded) {
+        return connected || torrentsLoaded;
+    }
+
     public static int countSeeding(List<Entry> entries) {
         int n = 0;
         if (entries == null)
