@@ -144,24 +144,28 @@ public class I2PSnarkServlet extends BasicServlet {
             !pathInContext.startsWith("/") || pathInContext.length() == 0 ||
             pathInContext.equals("/index.html") || pathInContext.startsWith(WARBASE))
             return super.getResource(pathInContext);
-        // files in the i2psnark/ directory
-        // get top level
-        pathInContext = pathInContext.substring(1);
-        File top = new File(pathInContext);
-        File parent;
-        while ((parent = top.getParentFile()) != null) {
-            top = parent;
-        }
-        Snark snark = _manager.getTorrentByBaseName(top.getPath());
-        if (snark != null) {
+        // Resolve only through a registered torrent: its current Storage base
+        // or its current .torrent file. Do not fall back to the data directory,
+        // which is wrong after a completed download or .torrent file is moved.
+        java.util.ArrayList<TorrentResources.Registered> registered =
+            new java.util.ArrayList<TorrentResources.Registered>();
+        for (Snark snark : _manager.getTorrents()) {
             Storage storage = snark.getStorage();
-            if (storage != null) {
-                File sbase = storage.getBase();
-                String child = pathInContext.substring(top.getPath().length());
-                return new File(sbase, child);
-            }
+            File data = storage != null ? storage.getBase() : null;
+            File torrentFile = null;
+            String name = snark.getName();
+            if (name != null && name.toLowerCase(Locale.US).endsWith(".torrent"))
+                torrentFile = new File(name);
+            registered.add(new TorrentResources.Registered(snark.getBaseName(), data, torrentFile));
         }
-        return new File(_resourceBase, pathInContext);
+        File resolved = TorrentResources.resolve(pathInContext, registered);
+        if (resolved != null)
+            return resolved;
+        // Magnets and fetches have no storage yet. The details page only needs a
+        // non-null resource so it can look the torrent up by base name.
+        if (TorrentResources.isRegisteredDetails(pathInContext, registered))
+            return new File("");
+        return null;
     }
 
     /**
@@ -3400,6 +3404,8 @@ public class I2PSnarkServlet extends BasicServlet {
                     r = sbase;
                 else
                     r = new File(sbase, pathInTorrent);
+                if (!TorrentResources.inside(sbase, r))
+                    r = new File("");
             } else {
                 // magnet, dummy
                 r = new File("");
@@ -4386,6 +4392,8 @@ public class I2PSnarkServlet extends BasicServlet {
             r = sbase;
         else
             r = new File(sbase, pathInTorrent);
+        if (!TorrentResources.inside(sbase, r))
+            return null;
         if (!r.isDirectory())
             return null;
         File[] ls = r.listFiles();

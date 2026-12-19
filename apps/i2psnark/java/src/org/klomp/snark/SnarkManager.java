@@ -3142,19 +3142,20 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                     }
                     return;
                 }
-                saveTorrentStatus(meta, storage.getBitField(), storage.getFilePriorities(), storage.getInOrder(),
-                                  moved.destination, storage.getPreserveFileNames(), snark.getUploaded(),
-                                  storage.getActivity(), !wasRunning);
-                String torrentPath = snark.getName();
-                removeSnark(snark);
-                boolean added = addTorrent(torrentPath, moved.destination, !wasRunning);
-                if (!added) {
-                    addMessage(_t("Moved {0} but could not reopen it for seeding.", snark.getBaseName()));
+                try {
+                    // Same Snark, new base. Re-adding used to leave the details page
+                    // pointing at the old data directory.
+                    storage.relocate(moved.destination);
+                } catch (IOException ioe) {
+                    addMessage(_t("Moved {0} but could not reopen it for seeding.", snark.getBaseName()) + ": " + ioe.getMessage());
                     return;
                 }
-                Snark reopened = getTorrentByInfoHash(meta.getInfoHash());
-                if (reopened != null)
-                    snark = reopened;
+                saveTorrentStatus(meta, storage.getBitField(), storage.getFilePriorities(), storage.getInOrder(),
+                                  storage.getBase(), storage.getPreserveFileNames(), snark.getUploaded(),
+                                  storage.getActivity(), !wasRunning);
+                if (wasRunning) {
+                    try { snark.startTorrent(); } catch (RuntimeException re) {}
+                }
                 movedData = true;
                 addMessage(_t("Moved completed download {0} to {1}", snark.getBaseName(), moved.destination.getAbsolutePath()));
             }

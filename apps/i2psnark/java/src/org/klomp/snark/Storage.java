@@ -63,7 +63,7 @@ public class Storage implements Closeable
 {
   private final MetaInfo metainfo;
   private final List<TorrentFile> _torrentFiles;
-  private final File _base;
+  private File _base;
   private final StorageListener listener;
   private final I2PSnarkUtil _util;
   private final Log _log;
@@ -1080,6 +1080,23 @@ public class Storage implements Closeable
   }
 
   /**
+   * Point this storage at data that has already been moved to {@code newBase}.
+   * Closes open file handles first. Does not move files.
+   * Caller should stop the torrent before calling this.
+   *
+   * @since 2.14.1 custom build
+   */
+  public synchronized void relocate(File newBase) throws IOException {
+      if (newBase == null)
+          throw new IOException("New data location is missing");
+      close();
+      File oldBase = _base;
+      _base = newBase;
+      for (TorrentFile tf : _torrentFiles)
+          tf.relocate(oldBase, newBase);
+  }
+
+  /**
    *  Does not include directories. Unsorted.
    *  @return a new List
    *  @since 0.9.15
@@ -1588,7 +1605,7 @@ public class Storage implements Closeable
   private class TorrentFile implements Comparable<TorrentFile> {
       public final long length;
       public final String name;
-      public final File RAFfile;
+      public File RAFfile;
       /**
        * when was RAF last accessed, or 0 if closed
        * locking: this
@@ -1626,6 +1643,19 @@ public class Storage implements Closeable
           name = n;
           length = len;
           RAFfile = f;
+      }
+
+      /** Point this file at the same relative path under a moved base. */
+      synchronized void relocate(File oldBase, File newBase) throws IOException {
+          closeRAF();
+          // name is the absolute path for a single-file torrent, and the
+          // path relative to the base for a multi-file torrent. The old base
+          // may already be gone, so do not test oldBase.isDirectory().
+          File named = new File(name);
+          if (named.isAbsolute())
+              RAFfile = newBase;
+          else
+              RAFfile = new File(newBase, name);
       }
 
       /*
