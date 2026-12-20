@@ -149,7 +149,8 @@ public class I2PSnarkServlet extends BasicServlet {
         // which is wrong after a completed download or .torrent file is moved.
         java.util.ArrayList<TorrentResources.Registered> registered =
             new java.util.ArrayList<TorrentResources.Registered>();
-        for (Snark snark : _manager.getTorrents()) {
+        java.util.ArrayList<Snark> loaded = new java.util.ArrayList<Snark>(_manager.getTorrents());
+        for (Snark snark : loaded) {
             Storage storage = snark.getStorage();
             File data = storage != null ? storage.getBase() : null;
             File torrentFile = null;

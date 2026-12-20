@@ -258,8 +258,8 @@ public class SnarkDetailsIntegrationTest {
         long deadline = System.currentTimeMillis() + 20000;
         while (mgr.getTorrents().size() < count && System.currentTimeMillis() < deadline)
             Thread.sleep(200);
-        // Routing runs when the torrent is added. Give the monitor a moment to finish moves.
-        Thread.sleep(500);
+        // Routing runs after the directory scan releases the torrent list lock.
+        Thread.sleep(2000);
     }
 
     private void torrent(File payload, File torrentFile) throws Exception {

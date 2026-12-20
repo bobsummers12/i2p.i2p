@@ -63,7 +63,7 @@ public class Storage implements Closeable
 {
   private final MetaInfo metainfo;
   private final List<TorrentFile> _torrentFiles;
-  private File _base;
+  private volatile File _base;
   private final StorageListener listener;
   private final I2PSnarkUtil _util;
   private final Log _log;
@@ -1604,7 +1604,7 @@ public class Storage implements Closeable
    */
   private class TorrentFile implements Comparable<TorrentFile> {
       public final long length;
-      public final String name;
+      public String name;
       public File RAFfile;
       /**
        * when was RAF last accessed, or 0 if closed
@@ -1652,10 +1652,12 @@ public class Storage implements Closeable
           // path relative to the base for a multi-file torrent. The old base
           // may already be gone, so do not test oldBase.isDirectory().
           File named = new File(name);
-          if (named.isAbsolute())
+          if (named.isAbsolute()) {
               RAFfile = newBase;
-          else
+              name = newBase.getPath();
+          } else {
               RAFfile = new File(newBase, name);
+          }
       }
 
       /*

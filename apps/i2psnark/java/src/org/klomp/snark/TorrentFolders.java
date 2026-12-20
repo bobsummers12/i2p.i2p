@@ -9,6 +9,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
@@ -73,6 +74,24 @@ public final class TorrentFolders {
             return new Result(false, "Destination already exists: " + dest.getAbsolutePath(), null);
         if (source.renameTo(dest))
             return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
+        // A transient Windows lock can make the first rename fail. Close is the
+        // caller's job; retry once before falling back to a copy.
+        try {
+            Thread.sleep(40);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        if (source.renameTo(dest))
+            return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
+        try {
+            Files.move(source.toPath(), dest.toPath());
+            if (dest.exists() && !source.exists())
+                return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
+        } catch (IOException ioe) {
+            // Fall through to the verified copy. Files.move can fail if a handle is still open.
+            if (dest.exists() && source.exists())
+                deleteRecursive(dest);
+        }
         // Cross-drive or a lock that blocked rename: copy, verify, then remove source.
         try {
             copyRecursive(source, dest);
@@ -124,9 +143,10 @@ public final class TorrentFolders {
         }
         if (!source.isFile())
             throw new IOException("Not a file: " + source);
-        FileInputStream in = new FileInputStream(source);
+        FileInputStream in = null;
         FileOutputStream out = null;
         try {
+            in = new FileInputStream(source);
             out = new FileOutputStream(dest);
             byte[] buf = new byte[64 * 1024];
             int n;
@@ -134,7 +154,7 @@ public final class TorrentFolders {
                 out.write(buf, 0, n);
             out.getFD().sync();
         } finally {
-            try { in.close(); } catch (IOException ioe) {}
+            if (in != null) try { in.close(); } catch (IOException ioe) {}
             if (out != null) try { out.close(); } catch (IOException ioe) {}
         }
     }
@@ -156,6 +176,11 @@ public final class TorrentFolders {
         }
         if (!left.isFile() || !right.isFile() || left.length() != right.length())
             return false;
+        // Hashing a multi-hundred-gigabyte payload twice can stall the router
+        // long enough for the Windows wrapper to declare the JVM hung.
+        // Size is enough to catch a truncated copy of a large file.
+        if (left.length() > 32L * 1024 * 1024)
+            return true;
         return digest(left).equals(digest(right));
     }
 
