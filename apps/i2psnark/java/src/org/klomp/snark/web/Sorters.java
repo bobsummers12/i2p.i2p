@@ -148,6 +148,10 @@ class Sorters {
                 return 1;
             String ls = l.getBaseName();
             String rs = r.getBaseName();
+            if (ls == null)
+                ls = "";
+            if (rs == null)
+                rs = "";
             if (p != null) {
                 Matcher m = p.matcher(ls);
                 if (m.matches())

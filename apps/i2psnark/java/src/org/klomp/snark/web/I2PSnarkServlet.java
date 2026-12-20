@@ -284,13 +284,21 @@ public class I2PSnarkServlet extends BasicServlet {
             PrintWriter out = resp.getWriter();
             //if (_log.shouldLog(Log.DEBUG))
             //    _manager.addMessage((_context.clock().now() / 1000) + " xhr1 p=" + req.getParameter("p"));
-            String xnonce = getNonce(req.getSession(), true);
-            writeMessages(out, false, peerString, xnonce);
-            boolean canWrite;
-            synchronized(this) {
-                canWrite = _resourceBase.canWrite();
+            // A failed refresh is shown by the page as "Router is down", even when
+            // the router and torrents are still running. Keep this response successful
+            // if a completion move races with the refresh.
+            try {
+                String xnonce = getNonce(req.getSession(), true);
+                writeMessages(out, false, peerString, xnonce);
+                boolean canWrite;
+                synchronized(this) {
+                    canWrite = _resourceBase.canWrite();
+                }
+                writeTorrents(out, req, canWrite, xnonce);
+            } catch (Throwable t) {
+                _log.error("Torrent list refresh failed", t);
+                out.write("<div class=\"snarkMessages\">Torrent list refresh failed. The router is still running.</div>");
             }
-            writeTorrents(out, req, canWrite, xnonce);
             return;
         }
 
@@ -798,7 +806,13 @@ public class I2PSnarkServlet extends BasicServlet {
             Snark snark = snarks.get(i);
             boolean showPeers = showDebug || "1".equals(peerParam) || Base64.encode(snark.getInfoHash()).equals(peerParam);
             boolean hide = i < start || i >= start + pageSize;
-            displaySnark(out, req, snark, uri, i, stats, showPeers, isDegraded, noThinsp, showDebug, hide, isRatSort, canWrite, xnonce);
+            try {
+                displaySnark(out, req, snark, uri, i, stats, showPeers, isDegraded, noThinsp, showDebug, hide, isRatSort, canWrite, xnonce);
+            } catch (Throwable t) {
+                // One torrent changing state during a completion move must not fail
+                // the whole refresh. The page treats a failed refresh as "Router is down".
+                _log.error("Unable to display torrent", t);
+            }
         }
 
         if (total == 0) {
@@ -1915,7 +1929,7 @@ public class I2PSnarkServlet extends BasicServlet {
 
         MetaInfo meta = snark.getMetaInfo();
         String b64 = Base64.encode(snark.getInfoHash());
-        String b64Short = b64.substring(0, 6);
+        String b64Short = b64.length() >= 6 ? b64.substring(0, 6) : b64;
         // isValid means isNotMagnet
         boolean isValid = meta != null;
         boolean isMultiFile = isValid && meta.getFiles() != null;

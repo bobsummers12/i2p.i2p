@@ -5,18 +5,28 @@ package org.klomp.snark.web;
  * with no warranty of any kind, either expressed or implied.
  */
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Properties;
 
 import javax.servlet.ServletConfig;
 import javax.servlet.ServletContext;
+import javax.servlet.ServletOutputStream;
+import javax.servlet.WriteListener;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import javax.servlet.http.HttpSession;
 
 import net.i2p.I2PAppContext;
 
@@ -54,6 +64,14 @@ public class CompletionMoveTest {
 
     private void run() throws Exception {
         root = new File(System.getProperty("i2p.dir.config")).getParentFile();
+        deleteTree(new File(root, "move-data"));
+        deleteTree(new File(root, "move-complete"));
+        deleteTree(new File(root, "move-download"));
+        deleteTree(new File(root, "move-done"));
+        deleteTree(new File(root, "locked-data"));
+        deleteTree(new File(root, "locked-complete"));
+        deleteTree(new File(root, "locked-download"));
+        deleteTree(new File(root, "locked-done"));
         data = dir("move-data");
         complete = dir("move-complete");
         download = dir("move-download");
@@ -104,6 +122,15 @@ public class CompletionMoveTest {
         lookup.join(5000);
         held.close();
         Thread.sleep(500);
+        int xhrFail = 0;
+        for (int i = 0; i < 6; i++) {
+            Resp ajax = hit(servlet, "/.ajax/xhr1.html");
+            if (ajax.status != 200 || ajax.text.indexOf("snarkTorrent") < 0)
+                xhrFail++;
+            mgr.torrentComplete(singleSnark);
+            mgr.torrentComplete(multiSnark);
+        }
+        check("torrent-list refresh stays available while completions are routed", xhrFail == 0);
         check("repeat completion with an open handle and UI lookup keeps the moved file",
               singleSnark.getStorage().getBase().isFile()
               && read(singleSnark.getStorage().getBase()).equals("single-bytes-payload")
@@ -224,6 +251,18 @@ public class CompletionMoveTest {
         out.close();
     }
 
+    private static void deleteTree(File file) {
+        if (file == null || !file.exists())
+            return;
+        file.setWritable(true);
+        File[] kids = file.listFiles();
+        if (kids != null) {
+            for (int i = 0; i < kids.length; i++)
+                deleteTree(kids[i]);
+        }
+        file.delete();
+    }
+
     private static String read(File file) throws Exception {
         return new String(Files.readAllBytes(file.toPath()), "UTF-8");
     }
@@ -263,6 +302,81 @@ public class CompletionMoveTest {
                 return "i2psnark";
             if ("getInitParameterNames".equals(method.getName()))
                 return Collections.emptyEnumeration();
+            return fallback(method.getReturnType());
+        });
+    }
+
+    private Resp hit(I2PSnarkServlet servlet, String path) throws Exception {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        int[] status = new int[] { 200 };
+        HttpSession session = (HttpSession) proxy(HttpSession.class, (proxy, method, args) -> {
+            if ("getId".equals(method.getName()))
+                return "completion";
+            return fallback(method.getReturnType());
+        });
+        HttpServletResponse resp = response(body, status);
+        HttpServletRequest req = request(path, session);
+        servlet.doGet(req, resp);
+        resp.getWriter().flush();
+        Resp out = new Resp();
+        out.status = status[0];
+        out.text = body.toString("UTF-8");
+        return out;
+    }
+
+    private static final class Resp {
+        int status;
+        String text;
+    }
+
+    private static HttpServletRequest request(String path, HttpSession session) {
+        return (HttpServletRequest) proxy(HttpServletRequest.class, (proxy, call, args) -> {
+            String name = call.getName();
+            if ("getMethod".equals(name))
+                return "GET";
+            if ("getServletPath".equals(name))
+                return path;
+            if ("getContextPath".equals(name))
+                return "/i2psnark";
+            if ("getRequestURI".equals(name))
+                return "/i2psnark" + path;
+            if ("getRequestURL".equals(name))
+                return new StringBuffer("http://127.0.0.1/i2psnark" + path);
+            if ("getSession".equals(name))
+                return session;
+            if ("getParameterMap".equals(name))
+                return Collections.emptyMap();
+            if ("getParameterNames".equals(name) || "getHeaders".equals(name) || "getHeaderNames".equals(name))
+                return Collections.emptyEnumeration();
+            if ("getCharacterEncoding".equals(name))
+                return "UTF-8";
+            return fallback(call.getReturnType());
+        });
+    }
+
+    private static HttpServletResponse response(final ByteArrayOutputStream body, final int[] status) {
+        final PrintWriter writer = new PrintWriter(new OutputStreamWriter(body), true);
+        final ServletOutputStream out = new ServletOutputStream() {
+            public boolean isReady() { return true; }
+            public void setWriteListener(WriteListener listener) {}
+            public void write(int b) { body.write(b); }
+        };
+        return (HttpServletResponse) proxy(HttpServletResponse.class, (proxy, method, args) -> {
+            String name = method.getName();
+            if ("sendError".equals(name) || "setStatus".equals(name)) {
+                status[0] = ((Integer) args[0]).intValue();
+                return null;
+            }
+            if ("getWriter".equals(name))
+                return writer;
+            if ("getOutputStream".equals(name))
+                return out;
+            if ("getCharacterEncoding".equals(name))
+                return "UTF-8";
+            if ("getStatus".equals(name))
+                return Integer.valueOf(status[0]);
+            if ("isCommitted".equals(name))
+                return Boolean.FALSE;
             return fallback(method.getReturnType());
         });
     }
