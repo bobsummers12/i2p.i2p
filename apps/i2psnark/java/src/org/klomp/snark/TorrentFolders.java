@@ -103,23 +103,18 @@ public final class TorrentFolders {
             sleepQuietly(80);
         }
         try {
+            // No COPY_ATTRIBUTES and no ATOMIC_MOVE. On Windows, Files.move throws
+            // AccessDeniedException both for a locked file and for a bad ACL.
+            // Either way, fall through to a byte copy that does not copy NTFS ACLs.
             Files.move(source.toPath(), dest.toPath());
             if (dest.exists() && !source.exists())
                 return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
-        } catch (AccessDeniedException ade) {
-            discardPartialDest(source, dest);
-            return new Result(false, permissionMessage(source, ade)
-                + ". The download was left in place.", null);
         } catch (IOException ioe) {
             discardPartialDest(source, dest);
-            if (isPermissionFailure(ioe))
-                return new Result(false, permissionMessage(source, ioe)
-                    + ". The download was left in place.", null);
-            // Fall through to the verified copy for a cross-drive move or a lock.
+            // Fall through to the verified copy.
         } catch (SecurityException se) {
             discardPartialDest(source, dest);
-            return new Result(false, permissionMessage(source, se)
-                + ". The download was left in place.", null);
+            // Fall through to the verified copy.
         }
         // Cross-drive, or a lock that blocked rename: copy bytes only, then remove source.
         // The copy does not copy ACLs.

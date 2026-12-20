@@ -3193,9 +3193,16 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                 stoppedForMove = true;
                 closeStorage(storage);
                 TorrentFolders.Result moved = moveWithRetry(storage, source, completeDir);
-                if (!moved.ok) {
-                    addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + moved.message);
+                if (!moved.ok && (moved.destination == null || !moved.destination.exists())) {
+                    String detail = moved.message != null ? moved.message : "move failed";
+                    addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + detail);
+                    _log.error("Could not move completed download " + snark.getBaseName() + ": " + detail);
                     return;
+                }
+                if (!moved.ok) {
+                    String detail = moved.message != null ? moved.message : "move failed";
+                    addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + detail);
+                    _log.error("Could not move completed download " + snark.getBaseName() + ": " + detail);
                 }
                 try {
                     // Same Snark, new base. Re-adding used to leave the details page
@@ -3206,6 +3213,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                         storage.relocate(moved.destination);
                     } catch (IOException ioe2) {
                         addMessage(_t("Moved {0} but could not reopen it for seeding.", snark.getBaseName()) + ": " + ioe2.getMessage());
+                        _log.error("Could not reopen moved download " + snark.getBaseName(), ioe2);
                         return;
                     }
                 }
@@ -3213,7 +3221,8 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                                   storage.getBase(), storage.getPreserveFileNames(), snark.getUploaded(),
                                   storage.getActivity(), !wasRunning);
                 movedData = true;
-                addMessage(_t("Moved completed download {0} to {1}", snark.getBaseName(), moved.destination.getAbsolutePath()));
+                if (moved.ok)
+                    addMessage(_t("Moved completed download {0} to {1}", snark.getBaseName(), moved.destination.getAbsolutePath()));
             } catch (RuntimeException e) {
                 _log.error("Error moving completed download " + snark.getBaseName(), e);
                 addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + e.getMessage());
@@ -3226,16 +3235,30 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
             }
         }
         File doneDir = usableDir(getTorrentDoneDirPath(), false);
-        if (doneDir == null)
+        if (doneDir == null) {
+            if (getTorrentDoneDirPath() != null && getTorrentDoneDirPath().trim().length() > 0) {
+                addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName())
+                           + ": completed .torrent folder is not usable: " + getTorrentDoneDirPath());
+                _log.error("Completed .torrent folder is not usable: " + getTorrentDoneDirPath());
+            }
             return;
+        }
         File torrentFile = new File(snark.getName());
-        if (!torrentFile.isFile() || TorrentFolders.isInside(doneDir, torrentFile))
+        if (!torrentFile.isFile()) {
+            addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName())
+                       + ": .torrent file is missing: " + torrentFile.getAbsolutePath());
+            _log.error("Torrent file missing, cannot move: " + torrentFile.getAbsolutePath());
+            return;
+        }
+        if (TorrentFolders.isInside(doneDir, torrentFile))
             return;
         try {
             TorrentFolders.Result movedTorrent = TorrentFolders.moveInto(torrentFile, doneDir);
             if (!movedTorrent.ok) {
                 addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName()) + ": " + movedTorrent.message);
-                return;
+                _log.error("Could not move .torrent file for " + snark.getBaseName() + ": " + movedTorrent.message);
+                if (movedTorrent.destination == null || !movedTorrent.destination.isFile())
+                    return;
             }
             String newPath;
             try {

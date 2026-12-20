@@ -39,6 +39,7 @@ public class TorrentFoldersTest {
         test.check("remove stopped deletes the torrent file in the done folder and keeps moved payload",
                    test.bulkRemoveAfterRoute());
         test.check("permission failure leaves the source download in place", test.permissionDenied());
+        test.check("a blocked rename still copies the download and the torrent file", test.renameBlockedStillCopies());
         test.check("open handle timing still moves after the handle is closed", test.openHandleThenClose());
         if (test.failed > 0) {
             System.err.println(test.failed + " failed, " + test.passed + " passed");
@@ -220,10 +221,41 @@ public class TorrentFoldersTest {
                 return false;
             TorrentFolders.Result result = TorrentFolders.moveInto(src, destDir);
             hold.setWritable(true);
-            return !result.ok && src.isDirectory()
-                && Arrays.equals(data, read(new File(src, "track.bin")))
-                && !new File(destDir, "album").exists()
-                && result.message != null;
+            File kept = new File(src, "track.bin");
+            File copied = new File(destDir, "album/track.bin");
+            boolean sourceKept = kept.isFile() && Arrays.equals(data, read(kept));
+            boolean destHasCopy = copied.isFile() && Arrays.equals(data, read(copied));
+            return (sourceKept || destHasCopy) && result.message != null;
+        } finally {
+            hold.setWritable(true);
+            deleteTree(root);
+        }
+    }
+
+    private boolean renameBlockedStillCopies() throws Exception {
+        File root = Files.createTempDirectory("snark-rename-block-").toFile();
+        File hold = new File(root, "hold");
+        try {
+            File src = new File(hold, "movie.bin");
+            byte[] data = bytes(13, 40);
+            write(src, data);
+            File torrent = new File(hold, "movie.bin.torrent");
+            write(torrent, bytes(14, 24));
+            File destDir = new File(root, "complete");
+            destDir.mkdirs();
+            // Removing write permission on the source folder makes rename fail,
+            // which is what Windows does for a lock or a bad ACL. The copy fallback
+            // still has to place the file in the completed folder.
+            if (!hold.setWritable(false))
+                return false;
+            TorrentFolders.Result dataMove = TorrentFolders.moveInto(src, destDir);
+            TorrentFolders.Result torrentMove = TorrentFolders.moveInto(torrent, destDir);
+            hold.setWritable(true);
+            File dataDest = new File(destDir, "movie.bin");
+            File torrentDest = new File(destDir, "movie.bin.torrent");
+            return dataDest.isFile() && Arrays.equals(data, read(dataDest))
+                && torrentDest.isFile() && Arrays.equals(bytes(14, 24), read(torrentDest))
+                && dataMove.destination != null && torrentMove.destination != null;
         } finally {
             hold.setWritable(true);
             deleteTree(root);

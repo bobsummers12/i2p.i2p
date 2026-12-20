@@ -98,12 +98,25 @@ public class CompletionMoveTest {
 
         Snark singleSnark = find(mgr, "single-complete.bin");
         Snark multiSnark = find(mgr, "multi-complete");
-        check("single-file completion move keeps the payload",
-              moved(singleSnark) && read(singleSnark.getStorage().getBase()).equals("single-bytes-payload"));
-        check("multi-file completion move keeps both files",
+        check("single-file data and .torrent move to the completed folders",
+              moved(singleSnark) && read(singleSnark.getStorage().getBase()).equals("single-bytes-payload")
+              && new File(done, "single-complete.bin.torrent").isFile()
+              && !new File(download, "single-complete.bin.torrent").exists()
+              && !new File(data, "single-complete.bin").exists());
+        check("multi-file data and .torrent move to the completed folders",
               moved(multiSnark)
               && new File(multiSnark.getStorage().getBase(), "a.bin").isFile()
-              && new File(multiSnark.getStorage().getBase(), "b.bin").isFile());
+              && new File(multiSnark.getStorage().getBase(), "b.bin").isFile()
+              && new File(done, "multi-complete.torrent").isFile()
+              && !new File(download, "multi-complete.torrent").exists()
+              && !new File(data, "multi-complete").exists());
+        mgr.torrentComplete(singleSnark);
+        mgr.torrentComplete(multiSnark);
+        Thread.sleep(800);
+        check("a later completion notice leaves seeding paths in the completed folders",
+              moved(singleSnark) && moved(multiSnark)
+              && singleSnark.getStorage().getBase().isFile()
+              && multiSnark.getStorage().getBase().isDirectory());
 
         // Completion path again, with a UI-style handle and a details lookup.
         RandomAccessFile held = new RandomAccessFile(singleSnark.getStorage().getBase(), "r");
