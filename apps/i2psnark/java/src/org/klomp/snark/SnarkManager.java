@@ -2948,14 +2948,18 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         if (meta == null || storage == null)
             return;
         if (snark.getDownloaded() > 0) {
-            addMessageNoEscape(_t("Download finished: {0}", linkify(snark)));
-            dtgNotify(Log.INFO,
-                      _t("Download finished: {0}", snark.getBaseName()),
-                      "/i2psnark/" + linkify(snark));
-            updateStatus(snark);
+            try {
+                addMessageNoEscape(_t("Download finished: {0}", linkify(snark)));
+                dtgNotify(Log.INFO,
+                          _t("Download finished: {0}", snark.getBaseName()),
+                          "/i2psnark/" + linkify(snark));
+                updateStatus(snark);
+            } catch (RuntimeException e) {
+                _log.error("Error notifying download completion", e);
+            }
         }
-        // Completion runs on a peer thread. Stopping the torrent from that
-        // thread can deadlock in PeerCoordinator.halt(), so route on the worker.
+        // Completion runs on a peer thread, and the completion recheck is still
+        // unwinding. Stopping or moving here can deadlock or move open files.
         enqueueRoute(snark);
     }
     
@@ -3180,38 +3184,46 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         if (completeDir != null && !TorrentFolders.isInside(completeDir, storage.getBase())) {
             boolean wasRunning = !snark.isStopped();
             File source = storage.getBase();
-            // Stop first so peer threads release Windows file handles.
-            snark.stopTorrent();
+            boolean stoppedForMove = false;
             try {
-                storage.close();
-            } catch (IOException ioe) {}
-            TorrentFolders.Result moved = TorrentFolders.moveInto(source, completeDir);
-            if (!moved.ok) {
-                addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + moved.message);
-                if (wasRunning) {
+                // The completion callback runs before the recheck releases storage.
+                waitForStorageIdle(storage);
+                // Stop first so peer threads release Windows file handles.
+                snark.stopTorrent();
+                stoppedForMove = true;
+                closeStorage(storage);
+                TorrentFolders.Result moved = moveWithRetry(storage, source, completeDir);
+                if (!moved.ok) {
+                    addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + moved.message);
+                    return;
+                }
+                try {
+                    // Same Snark, new base. Re-adding used to leave the details page
+                    // pointing at the old data directory.
+                    storage.relocate(moved.destination);
+                } catch (IOException ioe) {
+                    try {
+                        storage.relocate(moved.destination);
+                    } catch (IOException ioe2) {
+                        addMessage(_t("Moved {0} but could not reopen it for seeding.", snark.getBaseName()) + ": " + ioe2.getMessage());
+                        return;
+                    }
+                }
+                saveTorrentStatus(meta, storage.getBitField(), storage.getFilePriorities(), storage.getInOrder(),
+                                  storage.getBase(), storage.getPreserveFileNames(), snark.getUploaded(),
+                                  storage.getActivity(), !wasRunning);
+                movedData = true;
+                addMessage(_t("Moved completed download {0} to {1}", snark.getBaseName(), moved.destination.getAbsolutePath()));
+            } catch (RuntimeException e) {
+                _log.error("Error moving completed download " + snark.getBaseName(), e);
+                addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + e.getMessage());
+                return;
+            } finally {
+                // A failed or denied move must not leave a previously running torrent stopped.
+                if (stoppedForMove && wasRunning && snark.isStopped()) {
                     try { snark.startTorrent(); } catch (RuntimeException re) {}
                 }
-                return;
             }
-            try {
-                // Same Snark, new base. Re-adding used to leave the details page
-                // pointing at the old data directory.
-                storage.relocate(moved.destination);
-            } catch (IOException ioe) {
-                addMessage(_t("Moved {0} but could not reopen it for seeding.", snark.getBaseName()) + ": " + ioe.getMessage());
-                if (wasRunning) {
-                    try { snark.startTorrent(); } catch (RuntimeException re) {}
-                }
-                return;
-            }
-            saveTorrentStatus(meta, storage.getBitField(), storage.getFilePriorities(), storage.getInOrder(),
-                              storage.getBase(), storage.getPreserveFileNames(), snark.getUploaded(),
-                              storage.getActivity(), !wasRunning);
-            if (wasRunning) {
-                try { snark.startTorrent(); } catch (RuntimeException re) {}
-            }
-            movedData = true;
-            addMessage(_t("Moved completed download {0} to {1}", snark.getBaseName(), moved.destination.getAbsolutePath()));
         }
         File doneDir = usableDir(getTorrentDoneDirPath(), false);
         if (doneDir == null)
@@ -3219,25 +3231,68 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         File torrentFile = new File(snark.getName());
         if (!torrentFile.isFile() || TorrentFolders.isInside(doneDir, torrentFile))
             return;
-        TorrentFolders.Result movedTorrent = TorrentFolders.moveInto(torrentFile, doneDir);
-        if (!movedTorrent.ok) {
-            addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName()) + ": " + movedTorrent.message);
-            return;
-        }
-        String newPath;
         try {
-            newPath = movedTorrent.destination.getCanonicalPath();
-        } catch (IOException ioe) {
-            newPath = movedTorrent.destination.getAbsolutePath();
+            TorrentFolders.Result movedTorrent = TorrentFolders.moveInto(torrentFile, doneDir);
+            if (!movedTorrent.ok) {
+                addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName()) + ": " + movedTorrent.message);
+                return;
+            }
+            String newPath;
+            try {
+                newPath = movedTorrent.destination.getCanonicalPath();
+            } catch (IOException ioe) {
+                newPath = movedTorrent.destination.getAbsolutePath();
+            }
+            synchronized (_snarks) {
+                removeSnark(snark);
+                snark.setTorrentFile(newPath);
+                putSnark(newPath, snark);
+            }
+            addMessage(_t("Moved .torrent file for {0} to {1}", snark.getBaseName(), newPath));
+            if (movedData && _log.shouldLog(Log.INFO))
+                _log.info("Routed completed torrent " + snark.getBaseName());
+        } catch (RuntimeException e) {
+            _log.error("Error moving .torrent file for " + snark.getBaseName(), e);
+            addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName()) + ": " + e.getMessage());
         }
-        synchronized (_snarks) {
-            removeSnark(snark);
-            snark.setTorrentFile(newPath);
-            putSnark(newPath, snark);
+    }
+
+    /** Wait until the completion recheck has closed the torrent files. */
+    private void waitForStorageIdle(Storage storage) {
+        long deadline = System.currentTimeMillis() + 120000;
+        while (storage.isChecking() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
         }
-        addMessage(_t("Moved .torrent file for {0} to {1}", snark.getBaseName(), newPath));
-        if (movedData && _log.shouldLog(Log.INFO))
-            _log.info("Routed completed torrent " + snark.getBaseName());
+    }
+
+    private void closeStorage(Storage storage) {
+        try {
+            storage.close();
+        } catch (IOException ioe) {}
+    }
+
+    /**
+     * Close handles and retry the move. Windows can deny a same-drive rename
+     * while a peer, the UI, or an ACL check still has the file.
+     */
+    private TorrentFolders.Result moveWithRetry(Storage storage, File source, File destDir) {
+        TorrentFolders.Result moved = TorrentFolders.moveInto(source, destDir);
+        for (int attempt = 0; attempt < 4 && !moved.ok && source.exists(); attempt++) {
+            closeStorage(storage);
+            try {
+                Thread.sleep(150);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            moved = TorrentFolders.moveInto(source, destDir);
+        }
+        return moved;
     }
 
     /** Route a torrent that was just added, if it is already complete. */
@@ -3294,8 +3349,10 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                     continue;
                 try {
                     routeCompleted(snark);
-                } catch (RuntimeException e) {
-                    _log.error("Error routing completed torrent", e);
+                } catch (Throwable t) {
+                    // Keep the router thread alive. An Error here must not stop later moves
+                    // or take down the webapp.
+                    _log.error("Error routing completed torrent", t);
                 }
             }
         }

@@ -1,0 +1,281 @@
+package org.klomp.snark.web;
+
+/*
+ * Released into the public domain
+ * with no warranty of any kind, either expressed or implied.
+ */
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.util.Collections;
+import java.util.Properties;
+
+import javax.servlet.ServletConfig;
+import javax.servlet.ServletContext;
+
+import net.i2p.I2PAppContext;
+
+import org.klomp.snark.I2PSnarkUtil;
+import org.klomp.snark.MetaInfo;
+import org.klomp.snark.Snark;
+import org.klomp.snark.SnarkManager;
+import org.klomp.snark.Storage;
+
+/**
+ * Completion notification followed by a folder move, including an open handle
+ * and a permission failure. No router and no peer traffic.
+ *
+ * i2p.dir.base and i2p.dir.config must be set before the JVM starts.
+ */
+public class CompletionMoveTest {
+    private int passed;
+    private int failed;
+    private File root;
+    private File data;
+    private File complete;
+    private File download;
+    private File done;
+    private I2PSnarkUtil util;
+
+    public static void main(String[] args) throws Exception {
+        CompletionMoveTest test = new CompletionMoveTest();
+        test.run();
+        if (test.failed > 0) {
+            System.err.println(test.failed + " failed, " + test.passed + " passed");
+            System.exit(1);
+        }
+        System.out.println("OK " + test.passed + " checks");
+    }
+
+    private void run() throws Exception {
+        root = new File(System.getProperty("i2p.dir.config")).getParentFile();
+        data = dir("move-data");
+        complete = dir("move-complete");
+        download = dir("move-download");
+        done = dir("move-done");
+        util = new I2PSnarkUtil(I2PAppContext.getGlobalContext());
+        util.setFilesPublic(true);
+
+        File single = new File(data, "single-complete.bin");
+        write(single, "single-bytes-payload");
+        torrent(single, new File(download, "single-complete.bin.torrent"));
+
+        File multi = new File(data, "multi-complete");
+        multi.mkdirs();
+        write(new File(multi, "a.bin"), "multi-a");
+        write(new File(multi, "b.bin"), "multi-b");
+        torrent(multi, new File(download, "multi-complete.torrent"));
+
+        writeConfig(true);
+        I2PSnarkServlet servlet = start();
+        SnarkManager mgr = manager(servlet);
+        waitFor(mgr, 2, 30000);
+        waitMoved(mgr, "single-complete.bin", 20000);
+        waitMoved(mgr, "multi-complete", 20000);
+
+        Snark singleSnark = find(mgr, "single-complete.bin");
+        Snark multiSnark = find(mgr, "multi-complete");
+        check("single-file completion move keeps the payload",
+              moved(singleSnark) && read(singleSnark.getStorage().getBase()).equals("single-bytes-payload"));
+        check("multi-file completion move keeps both files",
+              moved(multiSnark)
+              && new File(multiSnark.getStorage().getBase(), "a.bin").isFile()
+              && new File(multiSnark.getStorage().getBase(), "b.bin").isFile());
+
+        // Completion path again, with a UI-style handle and a details lookup.
+        RandomAccessFile held = new RandomAccessFile(singleSnark.getStorage().getBase(), "r");
+        final I2PSnarkServlet lookupServlet = servlet;
+        final SnarkManager lookupMgr = mgr;
+        Thread lookup = new Thread(new Runnable() {
+            public void run() {
+                for (int i = 0; i < 20; i++) {
+                    lookupServlet.getResource("/single-complete.bin");
+                    lookupMgr.getTorrentByBaseName("single-complete.bin");
+                }
+            }
+        }, "completion-lookup");
+        lookup.start();
+        mgr.torrentComplete(singleSnark);
+        lookup.join(5000);
+        held.close();
+        Thread.sleep(500);
+        check("repeat completion with an open handle and UI lookup keeps the moved file",
+              singleSnark.getStorage().getBase().isFile()
+              && read(singleSnark.getStorage().getBase()).equals("single-bytes-payload")
+              && mgr.getTorrentByBaseName("single-complete.bin") == singleSnark);
+
+        servlet.destroy();
+
+        // Permission failure: completed-data folder cannot be written.
+        File lockedData = dir("locked-data");
+        File lockedComplete = dir("locked-complete");
+        File lockedDownload = dir("locked-download");
+        File lockedDone = dir("locked-done");
+        File payload = new File(lockedData, "denied.bin");
+        write(payload, "denied-bytes");
+        torrent(payload, new File(lockedDownload, "denied.bin.torrent"));
+        data = lockedData;
+        complete = lockedComplete;
+        download = lockedDownload;
+        done = lockedDone;
+        writeConfig(true);
+        if (!lockedComplete.setWritable(false)) {
+            check("permission failure leaves the completed download in place", false);
+            return;
+        }
+        servlet = start();
+        mgr = manager(servlet);
+        waitFor(mgr, 1, 30000);
+        Thread.sleep(1500);
+        Snark denied = find(mgr, "denied.bin");
+        boolean kept = denied != null && denied.getStorage() != null
+                       && denied.getStorage().getBase().isFile()
+                       && read(denied.getStorage().getBase()).equals("denied-bytes")
+                       && !new File(lockedComplete, "denied.bin").exists()
+                       && mgr.getTorrents().size() == 1;
+        lockedComplete.setWritable(true);
+        check("permission failure leaves the completed download in place", kept);
+        servlet.destroy();
+        lockedComplete.setWritable(true);
+    }
+
+    private void waitMoved(SnarkManager mgr, String name, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            Snark snark = find(mgr, name);
+            if (moved(snark))
+                return;
+            Thread.sleep(100);
+        }
+    }
+
+    private boolean moved(Snark snark) {
+        if (snark == null || snark.getStorage() == null)
+            return false;
+        File base = snark.getStorage().getBase();
+        File torrent = new File(snark.getName());
+        return base.exists()
+               && base.getAbsolutePath().startsWith(complete.getAbsolutePath())
+               && torrent.isFile()
+               && torrent.getParentFile().getAbsolutePath().equals(done.getAbsolutePath());
+    }
+
+    private Snark find(SnarkManager mgr, String name) {
+        for (Snark snark : mgr.getTorrents()) {
+            if (name.equals(snark.getBaseName()) || name.equals(snark.getMetaInfo() != null ? snark.getMetaInfo().getName() : null))
+                return snark;
+        }
+        return null;
+    }
+
+    private void writeConfig(boolean move) throws Exception {
+        Properties cfg = new Properties();
+        cfg.setProperty("i2psnark.dir", data.getAbsolutePath());
+        cfg.setProperty("i2psnark.filesPublic", "true");
+        cfg.setProperty("i2psnark.autoStart", "false");
+        cfg.setProperty("i2psnark.moveCompleted", Boolean.toString(move));
+        cfg.setProperty("i2psnark.completeDir", complete.getAbsolutePath());
+        cfg.setProperty("i2psnark.torrentDownloadDir", download.getAbsolutePath());
+        cfg.setProperty("i2psnark.torrentDoneDir", done.getAbsolutePath());
+        FileOutputStream out = new FileOutputStream(new File(System.getProperty("i2p.dir.config"), "i2psnark.config"));
+        cfg.store(out, "completion-move");
+        out.close();
+    }
+
+    private void torrent(File payload, File torrentFile) throws Exception {
+        Storage storage = new Storage(util, payload, "http://tracker.example.i2p/announce", null, "completion", false, null);
+        MetaInfo meta = storage.getMetaInfo();
+        storage.close();
+        FileOutputStream out = new FileOutputStream(torrentFile);
+        out.write(meta.getTorrentData());
+        out.close();
+    }
+
+    private I2PSnarkServlet start() throws Exception {
+        I2PSnarkServlet servlet = new I2PSnarkServlet();
+        servlet.init(configStub());
+        return servlet;
+    }
+
+    private void waitFor(SnarkManager mgr, int count, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (mgr.getTorrents().size() < count && System.currentTimeMillis() < deadline)
+            Thread.sleep(100);
+        Thread.sleep(400);
+    }
+
+    private File dir(String name) {
+        File dir = new File(root, name);
+        dir.mkdirs();
+        return dir;
+    }
+
+    private static void write(File file, String text) throws Exception {
+        File parent = file.getParentFile();
+        if (parent != null)
+            parent.mkdirs();
+        FileOutputStream out = new FileOutputStream(file);
+        out.write(text.getBytes("UTF-8"));
+        out.close();
+    }
+
+    private static String read(File file) throws Exception {
+        return new String(Files.readAllBytes(file.toPath()), "UTF-8");
+    }
+
+    private static SnarkManager manager(I2PSnarkServlet servlet) throws Exception {
+        Field field = I2PSnarkServlet.class.getDeclaredField("_manager");
+        field.setAccessible(true);
+        return (SnarkManager) field.get(servlet);
+    }
+
+    private void check(String name, boolean ok) {
+        if (ok) {
+            passed++;
+            System.out.println("PASS " + name);
+        } else {
+            failed++;
+            System.out.println("FAIL " + name);
+        }
+    }
+
+    private static Object proxy(Class<?> type, InvocationHandler handler) {
+        return Proxy.newProxyInstance(type.getClassLoader(), new Class[] { type }, handler);
+    }
+
+    private static ServletConfig configStub() {
+        final ServletContext ctx = (ServletContext) proxy(ServletContext.class, (proxy, method, args) -> {
+            if ("getContextPath".equals(method.getName()))
+                return "/i2psnark";
+            if ("getClassLoader".equals(method.getName()))
+                return CompletionMoveTest.class.getClassLoader();
+            return fallback(method.getReturnType());
+        });
+        return (ServletConfig) proxy(ServletConfig.class, (proxy, method, args) -> {
+            if ("getServletContext".equals(method.getName()))
+                return ctx;
+            if ("getServletName".equals(method.getName()))
+                return "i2psnark";
+            if ("getInitParameterNames".equals(method.getName()))
+                return Collections.emptyEnumeration();
+            return fallback(method.getReturnType());
+        });
+    }
+
+    private static Object fallback(Class<?> type) {
+        if (!type.isPrimitive())
+            return null;
+        if (type == boolean.class)
+            return Boolean.FALSE;
+        if (type == int.class)
+            return Integer.valueOf(0);
+        if (type == long.class)
+            return Long.valueOf(0);
+        return null;
+    }
+}

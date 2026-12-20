@@ -9,6 +9,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -55,12 +56,26 @@ public final class TorrentFolders {
     }
 
     public static Result moveInto(File source, File destDir) {
+        try {
+            return moveIntoUnchecked(source, destDir);
+        } catch (RuntimeException e) {
+            // SecurityException and similar permission failures must not escape
+            // into the completion thread. Leave the source where it is.
+            return new Result(false, permissionMessage(source, e), null);
+        }
+    }
+
+    private static Result moveIntoUnchecked(File source, File destDir) {
         if (source == null || !source.exists())
             return new Result(false, "Source is missing: " + source, null);
         if (destDir == null)
             return new Result(false, "Destination folder is not set", null);
-        if (!destDir.isDirectory() && !destDir.mkdirs())
-            return new Result(false, "Destination folder cannot be created: " + destDir, null);
+        try {
+            if (!destDir.isDirectory() && !destDir.mkdirs())
+                return new Result(false, "Destination folder cannot be created: " + destDir, null);
+        } catch (SecurityException se) {
+            return new Result(false, permissionMessage(destDir, se), null);
+        }
         if (!destDir.isDirectory() || !destDir.canWrite())
             return new Result(false, "Destination folder is not writable: " + destDir, null);
         File dest = new File(destDir, source.getName());
@@ -69,30 +84,45 @@ public final class TorrentFolders {
                 return new Result(true, "Already in the destination folder", dest);
         } catch (IOException ioe) {
             return new Result(false, "Could not resolve paths: " + ioe.getMessage(), null);
+        } catch (SecurityException se) {
+            return new Result(false, permissionMessage(source, se), null);
         }
         if (dest.exists())
             return new Result(false, "Destination already exists: " + dest.getAbsolutePath(), null);
-        if (source.renameTo(dest))
-            return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
-        // A transient Windows lock can make the first rename fail. Close is the
-        // caller's job; retry once before falling back to a copy.
-        try {
-            Thread.sleep(40);
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
+        // Same-drive NTFS rename. Retry because Windows can deny the rename while
+        // a handle is closing, or while an ACL check is briefly unavailable.
+        // Do not pass COPY_ATTRIBUTES or ATOMIC_MOVE: copying NTFS ACLs from a
+        // volume with old SIDs can throw AccessDeniedException.
+        for (int attempt = 0; attempt < 6; attempt++) {
+            try {
+                if (source.renameTo(dest))
+                    return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
+            } catch (SecurityException se) {
+                return new Result(false, permissionMessage(source, se), null);
+            }
+            sleepQuietly(80);
         }
-        if (source.renameTo(dest))
-            return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
         try {
             Files.move(source.toPath(), dest.toPath());
             if (dest.exists() && !source.exists())
                 return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
+        } catch (AccessDeniedException ade) {
+            discardPartialDest(source, dest);
+            return new Result(false, permissionMessage(source, ade)
+                + ". The download was left in place.", null);
         } catch (IOException ioe) {
-            // Fall through to the verified copy. Files.move can fail if a handle is still open.
-            if (dest.exists() && source.exists())
-                deleteRecursive(dest);
+            discardPartialDest(source, dest);
+            if (isPermissionFailure(ioe))
+                return new Result(false, permissionMessage(source, ioe)
+                    + ". The download was left in place.", null);
+            // Fall through to the verified copy for a cross-drive move or a lock.
+        } catch (SecurityException se) {
+            discardPartialDest(source, dest);
+            return new Result(false, permissionMessage(source, se)
+                + ". The download was left in place.", null);
         }
-        // Cross-drive or a lock that blocked rename: copy, verify, then remove source.
+        // Cross-drive, or a lock that blocked rename: copy bytes only, then remove source.
+        // The copy does not copy ACLs.
         try {
             copyRecursive(source, dest);
             if (!sameContents(source, dest)) {
@@ -102,11 +132,51 @@ public final class TorrentFolders {
         } catch (IOException ioe) {
             deleteRecursive(dest);
             return new Result(false, "Copy failed. Source was left in place: " + ioe.getMessage(), null);
+        } catch (SecurityException se) {
+            deleteRecursive(dest);
+            return new Result(false, permissionMessage(source, se)
+                + ". The download was left in place.", null);
         }
         if (!deleteRecursive(source))
             return new Result(false, "Copied to " + dest.getAbsolutePath()
-                + " but the original could not be removed: " + source, dest);
+                + " but the original could not be removed: " + source
+                + ". The original download was left in place.", dest);
         return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
+    }
+
+    private static void discardPartialDest(File source, File dest) {
+        if (dest.exists() && source.exists())
+            deleteRecursive(dest);
+    }
+
+    private static boolean isPermissionFailure(Throwable t) {
+        while (t != null) {
+            if (t instanceof AccessDeniedException || t instanceof SecurityException)
+                return true;
+            String msg = t.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase();
+                if (lower.contains("access is denied") || lower.contains("permission denied")
+                    || lower.contains("accessdenied"))
+                    return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private static String permissionMessage(File path, Throwable t) {
+        String detail = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+        return "Permission denied moving " + path + ": " + detail
+            + ". Check Windows folder permissions and ownership";
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** True when {@code path} is {@code dir} or inside it. */

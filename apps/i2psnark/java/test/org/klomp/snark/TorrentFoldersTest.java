@@ -7,6 +7,7 @@ package org.klomp.snark;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.List;
@@ -37,6 +38,8 @@ public class TorrentFoldersTest {
         test.check("blank watch folders keep only the data directory", test.blankWatch());
         test.check("remove stopped deletes the torrent file in the done folder and keeps moved payload",
                    test.bulkRemoveAfterRoute());
+        test.check("permission failure leaves the source download in place", test.permissionDenied());
+        test.check("open handle timing still moves after the handle is closed", test.openHandleThenClose());
         if (test.failed > 0) {
             System.err.println(test.failed + " failed, " + test.passed + " passed");
             System.exit(1);
@@ -200,6 +203,60 @@ public class TorrentFoldersTest {
             return outcome.count == 1 && removed[0] && !torrent.exists()
                 && payload.isDirectory() && Arrays.equals(payloadBytes, read(new File(payload, "track.bin")));
         } finally {
+            deleteTree(root);
+        }
+    }
+
+    private boolean permissionDenied() throws Exception {
+        File root = Files.createTempDirectory("snark-perm-").toFile();
+        File hold = new File(root, "hold");
+        try {
+            File src = new File(hold, "album");
+            byte[] data = bytes(11, 36);
+            write(new File(src, "track.bin"), data);
+            File destDir = new File(root, "complete");
+            destDir.mkdirs();
+            if (!hold.setWritable(false))
+                return false;
+            TorrentFolders.Result result = TorrentFolders.moveInto(src, destDir);
+            hold.setWritable(true);
+            return !result.ok && src.isDirectory()
+                && Arrays.equals(data, read(new File(src, "track.bin")))
+                && !new File(destDir, "album").exists()
+                && result.message != null;
+        } finally {
+            hold.setWritable(true);
+            deleteTree(root);
+        }
+    }
+
+    private boolean openHandleThenClose() throws Exception {
+        File root = Files.createTempDirectory("snark-handle-").toFile();
+        RandomAccessFile raf = null;
+        try {
+            File src = new File(root, "movie.bin");
+            byte[] data = bytes(12, 48);
+            write(src, data);
+            raf = new RandomAccessFile(src, "rw");
+            final RandomAccessFile held = raf;
+            Thread closer = new Thread(new Runnable() {
+                public void run() {
+                    try { Thread.sleep(120); } catch (InterruptedException ie) {}
+                    try { held.close(); } catch (Exception e) {}
+                }
+            }, "close-held-file");
+            closer.start();
+            File destDir = new File(root, "complete");
+            TorrentFolders.Result result = TorrentFolders.moveInto(src, destDir);
+            closer.join(2000);
+            File dest = new File(destDir, "movie.bin");
+            // Linux rename succeeds even while the handle is open. The retries
+            // still have to finish with the bytes intact at exactly one path.
+            boolean moved = result.ok && dest.isFile() && !src.exists() && Arrays.equals(data, read(dest));
+            boolean kept = !result.ok && src.isFile() && Arrays.equals(data, read(src));
+            return moved || kept;
+        } finally {
+            if (raf != null) try { raf.close(); } catch (Exception e) {}
             deleteTree(root);
         }
     }
