@@ -98,7 +98,7 @@ public final class TorrentFolders {
                 if (source.renameTo(dest))
                     return new Result(true, "Moved to " + dest.getAbsolutePath(), dest);
             } catch (SecurityException se) {
-                return new Result(false, permissionMessage(source, se), null);
+                // A denied rename still gets the byte-copy fallback below.
             }
             sleepQuietly(80);
         }
