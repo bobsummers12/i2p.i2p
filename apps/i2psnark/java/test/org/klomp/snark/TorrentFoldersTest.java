@@ -36,7 +36,7 @@ public class TorrentFoldersTest {
         test.check("close runs before the move and a close failure moves nothing", test.closeOrder());
         test.check("torrent file moves from downloading to done and a rescan still sees it", test.torrentRoute());
         test.check("blank watch folders keep only the data directory", test.blankWatch());
-        test.check("remove stopped deletes the torrent file in the done folder and keeps moved payload",
+        test.check("remove stopped keeps the torrent file in the done folder and the moved payload",
                    test.bulkRemoveAfterRoute());
         test.check("permission failure leaves the source download in place", test.permissionDenied());
         test.check("a blocked rename still copies the download and the torrent file", test.renameBlockedStillCopies());
@@ -201,7 +201,7 @@ public class TorrentFoldersTest {
                 new BulkTorrentActions.FileDeleter() {
                     public boolean delete(File file) { return file.delete(); }
                 });
-            return outcome.count == 1 && removed[0] && !torrent.exists()
+            return outcome.count == 1 && removed[0] && torrent.isFile()
                 && payload.isDirectory() && Arrays.equals(payloadBytes, read(new File(payload, "track.bin")));
         } finally {
             deleteTree(root);

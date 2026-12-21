@@ -283,12 +283,16 @@ public class SnarkStabilityTest {
         // Stop a subset so Remove stopped has work to do. Payloads must remain.
         int stopped = 0;
         List<File> payloads = new ArrayList<File>();
+        List<File> torrentFiles = new ArrayList<File>();
+        List<String> removedNames = new ArrayList<String>();
         for (Snark snark : new ArrayList<Snark>(mgr.getTorrents())) {
             if (stopped >= 8)
                 break;
             if (snark.getStorage() != null && snark.getStorage().complete()
                 && snark.getBaseName().startsWith("small-")) {
                 payloads.add(snark.getStorage().getBase());
+                torrentFiles.add(new File(snark.getName()));
+                removedNames.add(snark.getBaseName());
                 mgr.stopTorrent(snark, false);
                 stopped++;
             }
@@ -307,11 +311,24 @@ public class SnarkStabilityTest {
         params.put("action", new String[] { BulkTorrentActions.ACTION_REMOVE });
         hit(servlet, session, "POST", "/_post", params);
         boolean payloadsKept = true;
+        boolean torrentsKept = true;
         for (int i = 0; i < payloads.size(); i++) {
             if (!payloads.get(i).exists())
                 payloadsKept = false;
+            if (!torrentFiles.get(i).isFile())
+                torrentsKept = false;
+        }
+        Method scan = SnarkManager.class.getDeclaredMethod("monitorTorrents", boolean.class);
+        scan.setAccessible(true);
+        scan.invoke(mgr, Boolean.FALSE);
+        boolean stayedRemoved = true;
+        for (int i = 0; i < removedNames.size(); i++) {
+            if (findExact(mgr, removedNames.get(i)) != null)
+                stayedRemoved = false;
         }
         check("bulk remove stopped torrents and kept downloaded data", payloadsKept && stopped > 0);
+        check("bulk remove kept .torrent files and the folder scan did not add them back",
+              torrentsKept && stayedRemoved && stopped > 0);
     }
 
     private void crossFilesystemMove() throws Exception {
@@ -555,6 +572,14 @@ public class SnarkStabilityTest {
     private Snark findComplete(SnarkManager mgr) {
         for (Snark snark : mgr.getTorrents()) {
             if (snark.getStorage() != null && snark.getStorage().complete())
+                return snark;
+        }
+        return null;
+    }
+
+    private Snark findExact(SnarkManager mgr, String name) {
+        for (Snark snark : mgr.getTorrents()) {
+            if (name.equals(snark.getBaseName()))
                 return snark;
         }
         return null;

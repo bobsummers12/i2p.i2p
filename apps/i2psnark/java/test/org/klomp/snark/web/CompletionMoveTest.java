@@ -13,6 +13,7 @@ import java.io.PrintWriter;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.util.Collections;
@@ -149,6 +150,61 @@ public class CompletionMoveTest {
               && read(singleSnark.getStorage().getBase()).equals("single-bytes-payload")
               && mgr.getTorrentByBaseName("single-complete.bin") == singleSnark);
 
+        File incompletePayload = new File(data, "partial.bin");
+        write(incompletePayload, "partial");
+        torrent(incompletePayload, new File(download, "partial.bin.torrent"));
+        incompletePayload.delete();
+        Method earlyScan = SnarkManager.class.getDeclaredMethod("monitorTorrents", boolean.class);
+        earlyScan.setAccessible(true);
+        earlyScan.invoke(mgr, Boolean.FALSE);
+        waitFor(mgr, 3, 30000);
+        Snark partial = findPartial(mgr);
+        mgr.stopTorrent(singleSnark, false);
+        mgr.stopTorrent(multiSnark, false);
+        if (partial != null)
+            mgr.stopTorrent(partial, false);
+        boolean completeStatus = singleSnark.isStopped() && singleSnark.getStorage().complete()
+            && multiSnark.isStopped() && multiSnark.getStorage().complete();
+        File singleTorrent = new File(done, "single-complete.bin.torrent");
+        File multiTorrent = new File(done, "multi-complete.torrent");
+        File partialTorrent = new File(download, "partial.bin.torrent");
+        byte[] singleMeta = Files.readAllBytes(singleTorrent.toPath());
+        byte[] multiMeta = Files.readAllBytes(multiTorrent.toPath());
+        mgr.removeTorrentKeepingFiles(singleSnark);
+        mgr.removeTorrentKeepingFiles(multiSnark);
+        if (partial != null)
+            mgr.removeTorrentKeepingFiles(partial);
+        Method scan = SnarkManager.class.getDeclaredMethod("monitorTorrents", boolean.class);
+        scan.setAccessible(true);
+        scan.invoke(mgr, Boolean.FALSE);
+        Thread.sleep(400);
+        boolean filesKept = singleTorrent.isFile() && multiTorrent.isFile() && partialTorrent.isFile()
+            && ArraysEquals(singleMeta, Files.readAllBytes(singleTorrent.toPath()))
+            && ArraysEquals(multiMeta, Files.readAllBytes(multiTorrent.toPath()))
+            && new File(complete, "single-complete.bin").isFile()
+            && new File(complete, "multi-complete/a.bin").isFile()
+            && new File(complete, "multi-complete/b.bin").isFile();
+        boolean gone = find(mgr, "single-complete.bin") == null
+            && find(mgr, "multi-complete") == null
+            && findPartial(mgr) == null;
+        check("remove stopped drops stopped and completed torrents and keeps .torrent and data files",
+              completeStatus && partial != null && filesKept && gone);
+        check("the folder scan does not add a removed torrent back", gone && mgr.getTorrents().isEmpty());
+
+        servlet.destroy();
+        servlet = start();
+        mgr = manager(servlet);
+        Thread.sleep(4500);
+        scan = SnarkManager.class.getDeclaredMethod("monitorTorrents", boolean.class);
+        scan.setAccessible(true);
+        scan.invoke(mgr, Boolean.FALSE);
+        check("removed torrents stay off the list after restart",
+              mgr.getTorrents().isEmpty()
+              && singleTorrent.isFile()
+              && multiTorrent.isFile()
+              && partialTorrent.isFile()
+              && new File(complete, "single-complete.bin").isFile());
+
         servlet.destroy();
 
         // Permission failure: completed-data folder cannot be written.
@@ -203,6 +259,17 @@ public class CompletionMoveTest {
                && base.getAbsolutePath().startsWith(complete.getAbsolutePath())
                && torrent.isFile()
                && torrent.getParentFile().getAbsolutePath().equals(done.getAbsolutePath());
+    }
+
+    private Snark findPartial(SnarkManager mgr) {
+        for (Snark snark : mgr.getTorrents()) {
+            String base = snark.getBaseName();
+            String meta = snark.getMetaInfo() != null ? snark.getMetaInfo().getName() : null;
+            if ((base != null && base.indexOf("partial") >= 0) || (meta != null && meta.indexOf("partial") >= 0)
+                || (snark.getName() != null && snark.getName().indexOf("partial") >= 0))
+                return snark;
+        }
+        return null;
     }
 
     private Snark find(SnarkManager mgr, String name) {
@@ -278,6 +345,10 @@ public class CompletionMoveTest {
 
     private static String read(File file) throws Exception {
         return new String(Files.readAllBytes(file.toPath()), "UTF-8");
+    }
+
+    private static boolean ArraysEquals(byte[] left, byte[] right) {
+        return java.util.Arrays.equals(left, right);
     }
 
     private static SnarkManager manager(I2PSnarkServlet servlet) throws Exception {

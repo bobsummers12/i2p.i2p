@@ -76,6 +76,10 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
     private final Map<String, Snark> _filteredBaseNameToSnark;
     /** used to prevent DirMonitor from deleting torrents that don't have a torrent file yet */
     private final Set<String> _magnets;
+    /** Canonical .torrent paths removed from the list. Guarded by itself. */
+    private final Set<String> _removedPaths = new HashSet<String>();
+    /** Info hashes removed from the list. Guarded by {@link #_removedPaths}. */
+    private final Set<String> _removedHashes = new HashSet<String>();
     private final Object _addSnarkLock;
     private File _configFile;
     private File _configDir;
@@ -121,6 +125,8 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
     /** Folder that receives the .torrent file after the download completes. */
     public static final String PROP_TORRENT_DONE_DIR = "i2psnark.torrentDoneDir";
     private static final String PROP_META_PREFIX = "i2psnark.zmeta.";
+    /** Torrents removed from the list while their .torrent files stay in a watched folder. */
+    private static final String REMOVED_FILE = "i2psnark.removed";
     private static final String PROP_META_RUNNING = "running";
     private static final String PROP_META_STAMP = "stamp";
     private static final String PROP_META_BASE = "base";
@@ -321,6 +327,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         _configFile = new File(_configDir, CONFIG_FILE);
         _trackerMap = new ConcurrentHashMap<String, Tracker>(4);
         loadConfig(null);
+        loadRemovedTorrents();
         if (!ctx.isRouterContext())
             Runtime.getRuntime().addShutdownHook(new Thread(new TempDeleter(_util.getTempDir()), "Snark Temp Dir Deleter"));
     }
@@ -2145,6 +2152,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                 addMessage(_t("Torrent with this info hash is already running: {0}", snark.getBaseName()));
                 return false;
             }
+            forgetRemoved(filename, metainfo.getInfoHash());
             String name = metainfo.getName();
             snark = getTorrentByBaseName(name);
             if (snark != null) {
@@ -2204,6 +2212,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                 _log.error("Failed to write torrent file to " + filename);
                 return false;
             }
+            forgetRemoved(filename, null);
             if (!areFilesPublic())
                 SecureFileOutputStream.setPerms(new File(filename));
             // hold the lock for a long time
@@ -2778,6 +2787,141 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
             addMessageNoEscape(_t("Torrent stopped: {0}", linkify(torrent)));
         if (shouldRemove)
             removeTorrentStatus(torrent);
+    }
+
+    /**
+     * Remove a torrent from the list and keep its .torrent file and data.
+     * The folder scan and a later restart leave that file unloaded until
+     * the torrent is added again from I2PSnark.
+     */
+    public void removeTorrentKeepingFiles(Snark torrent) {
+        if (torrent == null)
+            return;
+        rememberRemoved(torrent);
+        stopTorrent(torrent, true);
+    }
+
+    /** Record a removed torrent so DirMonitor does not add the leftover .torrent file again. */
+    private void rememberRemoved(Snark torrent) {
+        String path = torrent.getName();
+        try {
+            if (path != null)
+                path = new File(path).getCanonicalPath();
+        } catch (IOException ioe) {}
+        String hash = torrent.getInfoHash() != null ? I2PSnarkUtil.toHex(torrent.getInfoHash()) : null;
+        synchronized (_removedPaths) {
+            if (path != null && path.length() > 0)
+                _removedPaths.add(path);
+            if (hash != null && hash.length() > 0)
+                _removedHashes.add(hash);
+            saveRemovedTorrents();
+        }
+    }
+
+    /** A torrent added from I2PSnark is no longer ignored. */
+    private void forgetRemoved(String filename, byte[] infoHash) {
+        String path = filename;
+        try {
+            if (path != null)
+                path = new File(path).getCanonicalPath();
+        } catch (IOException ioe) {}
+        if (infoHash == null && path != null)
+            infoHash = readInfoHash(path);
+        String hash = infoHash != null ? I2PSnarkUtil.toHex(infoHash) : null;
+        synchronized (_removedPaths) {
+            boolean changed = false;
+            if (path != null)
+                changed |= _removedPaths.remove(path);
+            if (hash != null)
+                changed |= _removedHashes.remove(hash);
+            if (changed)
+                saveRemovedTorrents();
+        }
+    }
+
+    /**
+     * True when this watched .torrent file belongs to a torrent that Remove stopped
+     * took off the list. A different torrent that later reuses the same path is allowed.
+     */
+    private boolean isRemovedTorrent(String filename) {
+        String path = filename;
+        try {
+            path = new File(filename).getCanonicalPath();
+        } catch (IOException ioe) {}
+        byte[] infoHash = readInfoHash(filename);
+        String hash = infoHash != null ? I2PSnarkUtil.toHex(infoHash) : null;
+        synchronized (_removedPaths) {
+            if (hash != null && _removedHashes.contains(hash))
+                return true;
+            if (path != null && _removedPaths.contains(path)) {
+                if (hash == null)
+                    return true;
+                // The path was reused by a different torrent.
+                _removedPaths.remove(path);
+                saveRemovedTorrents();
+                return false;
+            }
+            return false;
+        }
+    }
+
+    private static byte[] readInfoHash(String filename) {
+        FileInputStream fis = null;
+        try {
+            fis = new FileInputStream(filename);
+            return new MetaInfo(fis).getInfoHash();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (fis != null) try { fis.close(); } catch (IOException ioe) {}
+        }
+    }
+
+    private File removedTorrentsFile() {
+        return new File(_configDir, REMOVED_FILE);
+    }
+
+    private void loadRemovedTorrents() {
+        File file = removedTorrentsFile();
+        if (!file.isFile())
+            return;
+        java.io.BufferedReader reader = null;
+        try {
+            reader = new java.io.BufferedReader(new java.io.InputStreamReader(new FileInputStream(file), "UTF-8"));
+            String line;
+            synchronized (_removedPaths) {
+                while ((line = reader.readLine()) != null) {
+                    line = line.trim();
+                    if (line.startsWith("hash "))
+                        _removedHashes.add(line.substring(5).trim());
+                    else if (line.startsWith("path "))
+                        _removedPaths.add(line.substring(5).trim());
+                }
+            }
+        } catch (IOException ioe) {
+            _log.error("Unable to load removed torrent list " + file, ioe);
+        } finally {
+            if (reader != null) try { reader.close(); } catch (IOException ioe) {}
+        }
+    }
+
+    private void saveRemovedTorrents() {
+        File file = removedTorrentsFile();
+        java.io.PrintWriter out = null;
+        try {
+            out = new java.io.PrintWriter(new java.io.OutputStreamWriter(new FileOutputStream(file), "UTF-8"));
+            synchronized (_removedPaths) {
+                for (String hash : _removedHashes)
+                    out.println("hash " + hash);
+                for (String path : _removedPaths)
+                    out.println("path " + path);
+            }
+        } catch (IOException ioe) {
+            _log.error("Unable to save removed torrent list " + file, ioe);
+        } finally {
+            if (out != null)
+                out.close();
+        }
     }
 
     /**
@@ -3416,6 +3560,8 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         for (String name : foundNames) {
             if (existingNames.contains(name)) {
                 // already known.  noop
+            } else if (isRemovedTorrent(name)) {
+                // Remove stopped left this .torrent file on disk. Do not add it back.
             } else {
                 // Will call connect() in addTorrent() if enabled
                 //if (shouldStart && !_util.connect())

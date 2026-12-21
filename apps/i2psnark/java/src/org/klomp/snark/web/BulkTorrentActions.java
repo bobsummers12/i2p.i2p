@@ -15,9 +15,10 @@ import java.util.Locale;
 /**
  * Stop-all-seeding and remove-stopped decisions for I2PSnark.
  *
- * Remove stopped deletes .torrent metadata only for torrents whose stopped
- * flag is set, that are not starting, rechecking, or allocating, and that
- * have a .torrent file. It never deletes downloaded or partial data.
+ * Remove stopped drops stopped torrents from the list, including finished
+ * torrents whose status is Complete. It leaves the .torrent file, the
+ * downloaded data, and partial directories on disk. Running, seeding,
+ * starting, rechecking, and allocating torrents stay.
  * Rates are not consulted: stalled, downloading, and seeding are not stopped.
  * The destructive steps run only for POST, and only after the one-time
  * confirmation token matches. Cancel and a missing or wrong token change nothing.
@@ -43,19 +44,19 @@ public final class BulkTorrentActions {
     public static final String MSG_NEED_STOP =
         "Stop {0} seeding torrents? Only running completed torrents are stopped. Incomplete downloads keep running. Downloaded files are not deleted.";
     public static final String MSG_NONE_STOPPED =
-        "No stopped torrents with a .torrent file. Nothing was changed. Downloaded data was not deleted.";
+        "No stopped or completed torrents to remove. Nothing was changed. Downloaded data and .torrent files were not deleted.";
     public static final String MSG_NEED_REMOVE =
-        "Remove stopped torrents: remove {0} stopped torrents and delete their .torrent metadata files? Running, seeding, downloading, stalled, rechecking, starting, and allocating torrents are left alone. Magnets and torrent fetches are left alone. Downloaded files and partial data directories are kept and will not be deleted.";
+        "Remove stopped torrents: remove {0} stopped or completed torrents from the list? Running, seeding, downloading, stalled, rechecking, starting, and allocating torrents are left alone. Magnets and torrent fetches are left alone. Downloaded files, partial data directories, and .torrent files are kept and will not be deleted.";
     public static final String MSG_CANCELLED =
         "Cancelled. No torrents were changed. Downloaded data was not deleted.";
     public static final String MSG_STOPPED =
         "Stopped {0} seeding torrents. Incomplete downloads were left running. Downloaded files were not deleted.";
     public static final String MSG_REMOVED =
-        "Removed {0} stopped torrents. Their .torrent metadata files were deleted. Downloaded files and partial data directories were not deleted.";
+        "Removed {0} stopped or completed torrents. Downloaded files, partial data directories, and .torrent files were not deleted.";
     public static final String MSG_REMOVE_PARTIAL =
-        "Removed {0} stopped torrents. Some .torrent metadata files could not be deleted. Downloaded files and partial data directories were not deleted.";
+        "Removed {0} stopped or completed torrents. Some torrents could not be removed. Downloaded files, partial data directories, and .torrent files were not deleted.";
     public static final String MSG_REMOVE_NONE =
-        "No stopped torrents were removed. Downloaded files and partial data directories were not deleted.";
+        "No stopped or completed torrents were removed. Downloaded files, partial data directories, and .torrent files were not deleted.";
 
     public static final String REASON_NOT_FILE =
         "Refusing to delete metadata because it is not a .torrent file.";
@@ -221,9 +222,10 @@ public final class BulkTorrentActions {
     }
 
     /**
-     * Explicitly stopped, not starting, rechecking, or allocating, not a magnet
-     * or fetch, and it has a .torrent metadata path. Upload and download rates
-     * are ignored. Stalled is not stopped.
+     * Stopped incomplete torrents, and stopped finished torrents. I2PSnark
+     * shows a stopped finished torrent as Complete, not Stopped. Running
+     * seeding, downloading, starting, rechecking, and allocating rows stay.
+     * The .torrent file does not have to be readable for the row to be removed.
      */
     public static boolean isStoppedWithMetadata(Entry entry) {
         return entry != null
@@ -232,18 +234,16 @@ public final class BulkTorrentActions {
             && !entry.checking
             && !entry.allocating
             && entry.hasMetaInfo
-            && !entry.fetchOrMagnet
-            && entry.metadata != null;
+            && !entry.fetchOrMagnet;
     }
 
-    /** Stopped rows whose .torrent file is present. Missing files are not removable. */
+    /** Stopped rows, including stopped torrents whose status is Complete. */
     public static int countRemovableStopped(List<Entry> entries) {
         int n = 0;
         if (entries == null)
             return 0;
         for (int i = 0; i < entries.size(); i++) {
-            Entry entry = entries.get(i);
-            if (isStoppedWithMetadata(entry) && entry.metadata.exists())
+            if (isStoppedWithMetadata(entries.get(i)))
                 n++;
         }
         return n;
@@ -343,21 +343,16 @@ public final class BulkTorrentActions {
         int metaFailures = 0;
         for (int i = 0; i < entries.size(); i++) {
             Entry entry = entries.get(i);
-            if (!isStoppedWithMetadata(entry) || !entry.metadata.exists())
+            if (!isStoppedWithMetadata(entry))
                 continue;
             if (stillStopped != null && !stillStopped.isExplicitlyStopped(entry)) {
                 failures.add(new Failure(entry.displayName, REASON_NO_LONGER_STOPPED));
                 continue;
             }
-            String unsafe = unsafeMetadata(entry.metadata, entry.payload);
-            if (unsafe != null) {
-                failures.add(new Failure(entry.displayName, unsafe));
-                metaFailures++;
-                continue;
-            }
             try {
                 if (remover == null)
                     throw new IllegalStateException(REASON_CALLBACK);
+                // List removal only. The .torrent file and the payload stay on disk.
                 remover.removeFromList(entry);
             } catch (Exception e) {
                 failures.add(new Failure(entry.displayName, reasonOf(e)));
@@ -365,21 +360,6 @@ public final class BulkTorrentActions {
                 continue;
             }
             unlisted++;
-            boolean deleted = false;
-            try {
-                File canon = entry.metadata.getCanonicalFile();
-                if (deleter != null)
-                    deleted = deleter.delete(canon);
-                if (!deleted || canon.exists())
-                    deleted = false;
-            } catch (IOException ioe) {
-                deleted = false;
-            }
-            if (!deleted) {
-                // Already off the list. Do not touch the payload to "clean up".
-                failures.add(new Failure(entry.displayName, REASON_DELETE_FAILED));
-                metaFailures++;
-            }
         }
         if (unlisted == 0)
             return new Outcome(Kind.APPLIED, MSG_REMOVE_NONE, -1, null, true, failures);

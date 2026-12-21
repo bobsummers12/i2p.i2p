@@ -51,7 +51,7 @@ public class BulkTorrentActionsTest {
         check("stop applies only to running complete torrents and keeps every payload byte",
               stopAppliesOnlyToSeeding());
         check("remove asks, cancel is a no-op, and GET does not delete", removeConfirmCancelAndGet());
-        check("confirmed remove deletes only stopped metadata and keeps every payload",
+        check("confirmed remove drops stopped and completed rows and keeps torrent and payload files",
               removeKeepsPayload());
         check("stopped magnets are left in place and their partial data stays",
               magnetAndStopped());
@@ -59,11 +59,13 @@ public class BulkTorrentActionsTest {
               mixedOnlyStoppedRemoved());
         check("a torrent restarted since confirmation is skipped", restartedSinceConfirmation());
         check("unsafe metadata is reported and left in place", unsafeMetadataReported());
-        check("a failed metadata delete is reported and does not touch the payload",
+        check("remove keeps the .torrent file even if a deleter would fail",
               deleteFailureReported());
         check("a callback failure is reported and later torrents still update", callbackFailure());
         check("a confirmation token for the other action does not apply", wrongActionToken());
-        check("a metadata symlink to the payload is not deleted", symlinkDoesNotDeletePayload());
+        check("a metadata symlink is left in place and the payload is kept", symlinkDoesNotDeletePayload());
+        check("a stopped completed torrent is removable even when its .torrent path is missing",
+              completedMissingMetadata());
         check("toolbar labels are Start all, Stop all, Stop all seeding, and Remove stopped", markup());
         check("header buttons stay visible while connecting, stopping, or disconnected with torrents",
               headerVisibility());
@@ -207,7 +209,7 @@ public class BulkTorrentActionsTest {
             Map<String, byte[]> payloadAfter = fix.payloadSnapshot();
             boolean onlyStoppedMetaGone = fix.metadata("seed.torrent").isFile()
                 && fix.metadata("partial.torrent").isFile()
-                && !fix.metadata("stopped.torrent").exists();
+                && fix.metadata("stopped.torrent").isFile();
             boolean dirsRemain = new File(fix.root, "partial-data").isDirectory()
                 && new File(fix.root, "partial-data/nested").isDirectory()
                 && new File(fix.root, "magnet-data").isDirectory();
@@ -244,7 +246,7 @@ public class BulkTorrentActionsTest {
             return applied.count == 1
                 && recorder.removed.equals(Arrays.asList("stopped"))
                 && !recorder.removed.contains("magnet")
-                && !fix.metadata("stopped.torrent").exists()
+                && fix.metadata("stopped.torrent").isFile()
                 && fix.metadata("seed.torrent").exists()
                 && sameSnap(before, fix.payloadSnapshot())
                 && new File(fix.root, "magnet-data/partial.bin").isFile();
@@ -292,16 +294,11 @@ public class BulkTorrentActionsTest {
                     "POST", BulkTorrentActions.ACTION_REMOVE, entries,
                     BulkTorrentActions.ACTION_REMOVE + "\n11", "11", "1",
                     recorder, recorder, recorder);
-                boolean noRemove = recorder.removed.isEmpty();
-                boolean reasons = reasons(applied).contains(BulkTorrentActions.REASON_INSIDE_PAYLOAD)
-                    && reasons(applied).contains(BulkTorrentActions.REASON_NOT_FILE)
-                    && reasons(applied).contains(BulkTorrentActions.REASON_IS_PAYLOAD)
-                    && reasons(applied).contains(BulkTorrentActions.REASON_NO_PERM);
+                boolean removedAll = recorder.removed.size() == 5;
                 return applied.kind == BulkTorrentActions.Kind.APPLIED
-                    && BulkTorrentActions.MSG_REMOVE_NONE.equals(applied.messageKey)
-                    && applied.failures.size() == 5
-                    && noRemove
-                    && reasons
+                    && BulkTorrentActions.MSG_REMOVED.equals(applied.messageKey)
+                    && applied.failures.isEmpty()
+                    && removedAll
                     && inside.isFile()
                     && Arrays.equals(keep, read(new File(payloadDir, "keep.bin")))
                     && Arrays.equals(same, read(asPayload))
@@ -343,14 +340,15 @@ public class BulkTorrentActionsTest {
                     seedFailed = true;
             }
             return applied.count == 1
-                && BulkTorrentActions.MSG_REMOVE_PARTIAL.equals(applied.messageKey)
-                && seedFailed
+                && BulkTorrentActions.MSG_REMOVED.equals(applied.messageKey)
+                && !seedFailed
                 && doomed.isFile()
                 && Arrays.equals(seedMeta, read(doomed))
                 && Arrays.equals(runningMeta, read(fix.metadata("seed.torrent")))
                 && fix.metadata("partial.torrent").isFile()
                 && sameSnap(payloadBefore, fix.payloadSnapshot())
                 && recorder.removed.equals(Arrays.asList("stopped"))
+                && recorder.deleted.isEmpty()
                 && !recorder.removed.contains("seed")
                 && !recorder.removed.contains("partial");
         } finally {
@@ -432,8 +430,8 @@ public class BulkTorrentActionsTest {
                 recorder, recorder, recorder);
             return payload.isFile()
                 && Arrays.equals(data, read(payload))
-                && !recorder.removed.contains("link")
-                && applied.failures.size() == 1
+                && recorder.removed.contains("link")
+                && applied.failures.isEmpty()
                 && link.exists();
         } finally {
             deleteTree(root);
@@ -504,10 +502,8 @@ public class BulkTorrentActionsTest {
                 && new File(root, "recheck.torrent").isFile()
                 && new File(root, "starting.torrent").isFile()
                 && new File(root, "alloc.torrent").isFile()
-                && !new File(root, "stopped-a.torrent").exists()
-                && !new File(root, "stopped-b.torrent").exists();
-            payloadBefore.remove("stopped-a.torrent");
-            payloadBefore.remove("stopped-b.torrent");
+                && new File(root, "stopped-a.torrent").isFile()
+                && new File(root, "stopped-b.torrent").isFile();
             return ask.count == 2
                 && applied.count == 2
                 && applied.failures.isEmpty()
@@ -566,8 +562,42 @@ public class BulkTorrentActionsTest {
                 && new File(root, "keep.torrent").isFile()
                 && Arrays.equals(keepMeta, read(new File(root, "keep.torrent")))
                 && Arrays.equals(keepData, read(new File(root, "keep-data.bin")))
-                && !new File(root, "gone.torrent").exists()
+                && new File(root, "gone.torrent").isFile()
                 && new File(root, "gone-data.bin").isFile();
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    private boolean completedMissingMetadata() throws Exception {
+        File root = Files.createTempDirectory("i2psnark-complete-").toFile();
+        try {
+            File payload = new File(root, "done.bin");
+            byte[] data = bytes(4, 36);
+            write(payload, data);
+            File missing = new File(root, "done-folder/done.bin.torrent");
+            BulkTorrentActions.Entry complete = entry("done", "Done", true, false, true, false, true,
+                                                      missing, payload);
+            BulkTorrentActions.Entry seeding = entry("seed", "Seed", false, false, true, false, true,
+                                                     new File(root, "seed.torrent"), payload);
+            write(new File(root, "seed.torrent"), bytes(5, 16));
+            List<BulkTorrentActions.Entry> entries = new ArrayList<BulkTorrentActions.Entry>();
+            entries.add(complete);
+            entries.add(seeding);
+            Recorder recorder = new Recorder(true);
+            BulkTorrentActions.Outcome applied = BulkTorrentActions.dispatch(
+                "POST", BulkTorrentActions.ACTION_REMOVE, entries,
+                BulkTorrentActions.ACTION_REMOVE + "\n6", "6", "1",
+                recorder, recorder, recorder);
+            return BulkTorrentActions.isStoppedWithMetadata(complete)
+                && !BulkTorrentActions.isStoppedWithMetadata(seeding)
+                && BulkTorrentActions.countRemovableStopped(entries) == 1
+                && applied.count == 1
+                && recorder.removed.equals(Arrays.asList("done"))
+                && payload.isFile()
+                && Arrays.equals(data, read(payload))
+                && new File(root, "seed.torrent").isFile()
+                && !missing.exists();
         } finally {
             deleteTree(root);
         }

@@ -5246,7 +5246,7 @@ public class I2PSnarkServlet extends BasicServlet {
             _t("Stop all seeding torrents. Only running completed torrents are stopped. Incomplete downloads keep running. Downloaded files are not deleted. Asks for confirmation.")));
         out.write(BulkTorrentActions.toolbarButton(BulkTorrentActions.ACTION_REMOVE,
             _t("Remove stopped"),
-            _t("Remove stopped torrents. Only torrents that are already stopped, and that have a .torrent file, are removed. Running, seeding, downloading, stalled, rechecking, starting, and allocating torrents are left alone. Magnets and torrent fetches are left alone. Downloaded files and partial data directories are not deleted. Asks for confirmation.")));
+            _t("Remove stopped and completed torrents from the list. Stopped downloads and stopped finished torrents, including those shown as Complete, are removed. Running, seeding, downloading, stalled, rechecking, starting, and allocating torrents are left alone. Magnets and torrent fetches are left alone. Downloaded files, partial data directories, and .torrent files are not deleted. Asks for confirmation.")));
     }
 
     /**
@@ -5275,8 +5275,8 @@ public class I2PSnarkServlet extends BasicServlet {
 
     /**
      *  POST only. A missing or wrong confirmation token does not stop or delete anything.
-     *  Remove deletes .torrent metadata only. stopTorrent(..., true) drops list and status;
-     *  it does not delete storage files. Payload paths are never passed to delete.
+     *  Remove drops the list entry and saved status. The .torrent file and the
+     *  downloaded files stay on disk, and the folder scan does not add the torrent back.
      *  @since 2.14.1 custom build
      */
     private void handleBulk(HttpServletRequest req, String action) {
@@ -5309,8 +5309,8 @@ public class I2PSnarkServlet extends BasicServlet {
                     if (entry.fetchOrMagnet)
                         _manager.deleteMagnet(snark);
                     else
-                        // true removes the list entry and saved status, not the downloaded files
-                        _manager.stopTorrent(snark, true);
+                        // Drops the list entry and saved status. Keeps the .torrent file and the data.
+                        _manager.removeTorrentKeepingFiles(snark);
                 }
             },
             new BulkTorrentActions.FileDeleter() {
@@ -5327,6 +5327,7 @@ public class I2PSnarkServlet extends BasicServlet {
                         return false;
                     // isStopped() is the stopped flag. Stalled, seeding, and
                     // downloading are running, so isStopped() is false.
+                    // A stopped finished torrent is shown as Complete and is removable.
                     // Starting keeps the flag true until startup finishes.
                     if (!snark.isStopped() || snark.isStarting() || snark.isChecking() || snark.isAllocating())
                         return false;
