@@ -175,7 +175,7 @@ public class FetchAndAdd extends Snark implements EepGet.StatusListener, Runnabl
 
             String originalName = Storage.filterName(name);
             name = originalName + ".torrent";
-            File torrentFile = new File(_mgr.getDataDir(), name);
+            File torrentFile = new File(_mgr.getTorrentStoreDir(), name);
 
             String canonical = torrentFile.getCanonicalPath();
 

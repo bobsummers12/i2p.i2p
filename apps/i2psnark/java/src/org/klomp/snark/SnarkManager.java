@@ -76,6 +76,10 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
     private final Map<String, Snark> _filteredBaseNameToSnark;
     /** used to prevent DirMonitor from deleting torrents that don't have a torrent file yet */
     private final Set<String> _magnets;
+    /** Canonical .torrent paths removed from the list. Guarded by itself. */
+    private final Set<String> _removedPaths = new HashSet<String>();
+    /** Info hashes removed from the list. Guarded by {@link #_removedPaths}. */
+    private final Set<String> _removedHashes = new HashSet<String>();
     private final Object _addSnarkLock;
     private File _configFile;
     private File _configDir;
@@ -92,6 +96,10 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
     private final ConnectionAcceptor _connectionAcceptor;
     private final BandwidthManager _bwManager;
     private Thread _monitor;
+    private Thread _router;
+    private final List<Snark> _routeQueue = new ArrayList<Snark>();
+    /** Serializes completed-data moves. Never acquire this while holding {@link #_snarks}. */
+    private final Object _routeLock = new Object();
     private volatile boolean _running;
     private volatile boolean _stopping;
     private final Map<String, Tracker> _trackerMap;
@@ -109,7 +117,16 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
     /** @since 0.9.62 */
     public static final String PROP_DOWNBW_MAX = "i2psnark.downbw.max";
     public static final String PROP_DIR = "i2psnark.dir";
+    /** Move finished downloads into {@link #PROP_COMPLETE_DIR}. Blank or false keeps the old layout. */
+    public static final String PROP_MOVE_COMPLETED = "i2psnark.moveCompleted";
+    public static final String PROP_COMPLETE_DIR = "i2psnark.completeDir";
+    /** Folder watched for new .torrent files. Blank keeps watching the data directory. */
+    public static final String PROP_TORRENT_DOWNLOAD_DIR = "i2psnark.torrentDownloadDir";
+    /** Folder that receives the .torrent file after the download completes. */
+    public static final String PROP_TORRENT_DONE_DIR = "i2psnark.torrentDoneDir";
     private static final String PROP_META_PREFIX = "i2psnark.zmeta.";
+    /** Torrents removed from the list while their .torrent files stay in a watched folder. */
+    private static final String REMOVED_FILE = "i2psnark.removed";
     private static final String PROP_META_RUNNING = "running";
     private static final String PROP_META_STAMP = "stamp";
     private static final String PROP_META_BASE = "base";
@@ -310,6 +327,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         _configFile = new File(_configDir, CONFIG_FILE);
         _trackerMap = new ConcurrentHashMap<String, Tracker>(4);
         loadConfig(null);
+        loadRemovedTorrents();
         if (!ctx.isRouterContext())
             Runtime.getRuntime().addShutdownHook(new Thread(new TempDeleter(_util.getTempDir()), "Snark Temp Dir Deleter"));
     }
@@ -337,6 +355,8 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         }
         _monitor = new I2PAppThread(new DirMonitor(), "Snark DirMonitor", true);
         _monitor.start();
+        _router = new I2PAppThread(new CompletionRouter(), "Snark CompletionRouter", true);
+        _router.start();
         // only if default instance
         if (_context.isRouterContext() && "i2psnark".equals(_contextName))
             // delay until UpdateManager is there
@@ -412,6 +432,11 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         }
         _running = false;
         _monitor.interrupt();
+        if (_router != null)
+            _router.interrupt();
+        synchronized (_routeQueue) {
+            _routeQueue.notifyAll();
+        }
         _connectionAcceptor.halt();
         _idleChecker.cancel();
         stopAllTorrents(true);
@@ -620,6 +645,84 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                 f = new SecureDirectory(_context.getAppDir(), dir);
         }
         return f; 
+    }
+
+    public boolean shouldMoveCompleted() {
+        return Boolean.parseBoolean(_config.getProperty(PROP_MOVE_COMPLETED, "false"));
+    }
+
+    public String getCompleteDirPath() {
+        return _config.getProperty(PROP_COMPLETE_DIR, "");
+    }
+
+    public String getTorrentDownloadDirPath() {
+        return _config.getProperty(PROP_TORRENT_DOWNLOAD_DIR, "");
+    }
+
+    public String getTorrentDoneDirPath() {
+        return _config.getProperty(PROP_TORRENT_DONE_DIR, "");
+    }
+
+    /**
+     * Where new .torrent files are written. The data directory when the
+     * downloading-torrent folder is blank.
+     */
+    public File getTorrentStoreDir() {
+        File dir = usableDir(getTorrentDownloadDirPath(), false);
+        return dir != null ? dir : getDataDir();
+    }
+
+    /**
+     * Save the optional folder settings. Blank paths clear the setting and
+     * restore the previous layout. Does not move torrents that are already loaded.
+     */
+    public void updateFolderConfig(boolean moveCompleted, String completeDir,
+                                   String torrentDownloadDir, String torrentDoneDir) {
+        synchronized (_configLock) {
+            _config.setProperty(PROP_MOVE_COMPLETED, Boolean.toString(moveCompleted));
+            storeOptionalDir(PROP_COMPLETE_DIR, completeDir, "Completed-data folder");
+            storeOptionalDir(PROP_TORRENT_DOWNLOAD_DIR, torrentDownloadDir, "Downloading .torrent folder");
+            storeOptionalDir(PROP_TORRENT_DONE_DIR, torrentDoneDir, "Completed .torrent folder");
+            if (moveCompleted && usableDir(getCompleteDirPath(), false) == null)
+                addMessage(_t("Move completed torrents is on, but the completed-data folder is not usable. Downloads will stay where they are."));
+            saveConfig();
+        }
+    }
+
+    private void storeOptionalDir(String prop, String path, String label) {
+        if (path == null)
+            return;
+        path = DataHelper.stripHTML(path.trim());
+        if (path.length() == 0) {
+            _config.remove(prop);
+            return;
+        }
+        File dir = usableDir(path, true);
+        if (dir == null) {
+            addMessage(label + " was not saved: " + path);
+            return;
+        }
+        _config.setProperty(prop, dir.getAbsolutePath());
+        addMessage(label + " set to " + dir.getAbsolutePath());
+    }
+
+    /** @return the directory, or null if blank or unusable */
+    private File usableDir(String path, boolean create) {
+        if (path == null)
+            return null;
+        path = path.trim();
+        if (path.length() == 0)
+            return null;
+        File dir = areFilesPublic() ? new File(path) : new SecureDirectory(path);
+        if (!dir.isAbsolute())
+            return null;
+        if (!dir.exists()) {
+            if (!create || !dir.mkdirs())
+                return null;
+        }
+        if (!dir.isDirectory() || !dir.canRead() || !dir.canWrite())
+            return null;
+        return dir;
     }
 
     /**
@@ -1850,7 +1953,26 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
             if (!_context.isRouterContext())
                 System.out.println(_t("Torrent added: {0}", torrent.getBaseName()));
         }
+        // Routing happens after the caller releases _snarks. Doing it here
+        // would stop and move the torrent while DirMonitor still holds that lock.
         return true;
+    }
+
+    /**
+     * True when this .torrent file is another copy of a torrent that is already loaded.
+     * Watching the download folder and the completed-torrent folder makes that normal.
+     */
+    private boolean torrentAlreadyLoaded(String filename) {
+        FileInputStream fis = null;
+        try {
+            fis = new FileInputStream(filename);
+            MetaInfo info = new MetaInfo(fis);
+            return getTorrentByInfoHash(info.getInfoHash()) != null;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (fis != null) try { fis.close(); } catch (IOException ioe) {}
+        }
     }
     
     /**
@@ -2023,12 +2145,14 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
     public boolean addTorrent(MetaInfo metainfo, BitField bitfield, String filename,
                               File baseFile, boolean dontAutoStart) throws IOException {
         // prevent interference by DirMonitor
+        boolean ok = false;
         synchronized (_snarks) {
             Snark snark = getTorrentByInfoHash(metainfo.getInfoHash());
             if (snark != null) {
                 addMessage(_t("Torrent with this info hash is already running: {0}", snark.getBaseName()));
                 return false;
             }
+            forgetRemoved(filename, metainfo.getInfoHash());
             String name = metainfo.getName();
             snark = getTorrentByBaseName(name);
             if (snark != null) {
@@ -2042,7 +2166,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
             // so addTorrent won't recheck            
             if (filename == null) {
                 String filtered = Storage.filterName(name);
-                File f = new File(getDataDir(), filtered + ".torrent");
+                File f = new File(getTorrentStoreDir(), filtered + ".torrent");
                 if (f.exists()) {
                     addMessage(_t("Failed to copy torrent file to {0}", f.getAbsolutePath()));
                     _log.error("Torrent file already exists: " + f);
@@ -2052,13 +2176,16 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
             try {
                 locked_writeMetaInfo(metainfo, filename, areFilesPublic());
                 // hold the lock for a long time
-                return addTorrent(filename, baseFile, dontAutoStart);
+                ok = addTorrent(filename, baseFile, dontAutoStart);
             } catch (IOException ioe) {
                 addMessage(_t("Failed to copy torrent file to {0}", filename));
                 _log.error("Failed to write torrent file", ioe);
                 return false;
             }
         }
+        if (ok)
+            routeAdded(filename);
+        return ok;
     }
 
     /**
@@ -2077,6 +2204,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
      */
     public boolean copyAndAddTorrent(File fromfile, String filename, File dataDir) throws IOException {
         // prevent interference by DirMonitor
+        boolean ok;
         synchronized (_snarks) {
             boolean success = FileUtil.copy(fromfile.getAbsolutePath(), filename, false);
             if (!success) {
@@ -2084,11 +2212,15 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                 _log.error("Failed to write torrent file to " + filename);
                 return false;
             }
+            forgetRemoved(filename, null);
             if (!areFilesPublic())
                 SecureFileOutputStream.setPerms(new File(filename));
             // hold the lock for a long time
-            return addTorrent(filename, null, false, dataDir);
+            ok = addTorrent(filename, null, false, dataDir);
          }
+        if (ok)
+            routeAdded(filename);
+        return ok;
     }
 
     /**
@@ -2658,6 +2790,141 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
     }
 
     /**
+     * Remove a torrent from the list and keep its .torrent file and data.
+     * The folder scan and a later restart leave that file unloaded until
+     * the torrent is added again from I2PSnark.
+     */
+    public void removeTorrentKeepingFiles(Snark torrent) {
+        if (torrent == null)
+            return;
+        rememberRemoved(torrent);
+        stopTorrent(torrent, true);
+    }
+
+    /** Record a removed torrent so DirMonitor does not add the leftover .torrent file again. */
+    private void rememberRemoved(Snark torrent) {
+        String path = torrent.getName();
+        try {
+            if (path != null)
+                path = new File(path).getCanonicalPath();
+        } catch (IOException ioe) {}
+        String hash = torrent.getInfoHash() != null ? I2PSnarkUtil.toHex(torrent.getInfoHash()) : null;
+        synchronized (_removedPaths) {
+            if (path != null && path.length() > 0)
+                _removedPaths.add(path);
+            if (hash != null && hash.length() > 0)
+                _removedHashes.add(hash);
+            saveRemovedTorrents();
+        }
+    }
+
+    /** A torrent added from I2PSnark is no longer ignored. */
+    private void forgetRemoved(String filename, byte[] infoHash) {
+        String path = filename;
+        try {
+            if (path != null)
+                path = new File(path).getCanonicalPath();
+        } catch (IOException ioe) {}
+        if (infoHash == null && path != null)
+            infoHash = readInfoHash(path);
+        String hash = infoHash != null ? I2PSnarkUtil.toHex(infoHash) : null;
+        synchronized (_removedPaths) {
+            boolean changed = false;
+            if (path != null)
+                changed |= _removedPaths.remove(path);
+            if (hash != null)
+                changed |= _removedHashes.remove(hash);
+            if (changed)
+                saveRemovedTorrents();
+        }
+    }
+
+    /**
+     * True when this watched .torrent file belongs to a torrent that Remove stopped
+     * took off the list. A different torrent that later reuses the same path is allowed.
+     */
+    private boolean isRemovedTorrent(String filename) {
+        String path = filename;
+        try {
+            path = new File(filename).getCanonicalPath();
+        } catch (IOException ioe) {}
+        byte[] infoHash = readInfoHash(filename);
+        String hash = infoHash != null ? I2PSnarkUtil.toHex(infoHash) : null;
+        synchronized (_removedPaths) {
+            if (hash != null && _removedHashes.contains(hash))
+                return true;
+            if (path != null && _removedPaths.contains(path)) {
+                if (hash == null)
+                    return true;
+                // The path was reused by a different torrent.
+                _removedPaths.remove(path);
+                saveRemovedTorrents();
+                return false;
+            }
+            return false;
+        }
+    }
+
+    private static byte[] readInfoHash(String filename) {
+        FileInputStream fis = null;
+        try {
+            fis = new FileInputStream(filename);
+            return new MetaInfo(fis).getInfoHash();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (fis != null) try { fis.close(); } catch (IOException ioe) {}
+        }
+    }
+
+    private File removedTorrentsFile() {
+        return new File(_configDir, REMOVED_FILE);
+    }
+
+    private void loadRemovedTorrents() {
+        File file = removedTorrentsFile();
+        if (!file.isFile())
+            return;
+        java.io.BufferedReader reader = null;
+        try {
+            reader = new java.io.BufferedReader(new java.io.InputStreamReader(new FileInputStream(file), "UTF-8"));
+            String line;
+            synchronized (_removedPaths) {
+                while ((line = reader.readLine()) != null) {
+                    line = line.trim();
+                    if (line.startsWith("hash "))
+                        _removedHashes.add(line.substring(5).trim());
+                    else if (line.startsWith("path "))
+                        _removedPaths.add(line.substring(5).trim());
+                }
+            }
+        } catch (IOException ioe) {
+            _log.error("Unable to load removed torrent list " + file, ioe);
+        } finally {
+            if (reader != null) try { reader.close(); } catch (IOException ioe) {}
+        }
+    }
+
+    private void saveRemovedTorrents() {
+        File file = removedTorrentsFile();
+        java.io.PrintWriter out = null;
+        try {
+            out = new java.io.PrintWriter(new java.io.OutputStreamWriter(new FileOutputStream(file), "UTF-8"));
+            synchronized (_removedPaths) {
+                for (String hash : _removedHashes)
+                    out.println("hash " + hash);
+                for (String path : _removedPaths)
+                    out.println("path " + path);
+            }
+        } catch (IOException ioe) {
+            _log.error("Unable to save removed torrent list " + file, ioe);
+        } finally {
+            if (out != null)
+                out.close();
+        }
+    }
+
+    /**
      * Stop the torrent and delete the torrent file itself, but leaving the data
      * behind. Removes saved config file also.
      * Holds the snarks lock to prevent interference from the DirMonitor.
@@ -2773,8 +3040,11 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                 try {
                     // Don't let this interfere with .torrent files being added or deleted
                     synchronized (_snarks) {
-                        ok = monitorTorrents(dir, autostart);
+                        ok = monitorTorrents(autostart);
                     }
+                    // Moves stop and restart torrents and can copy large files.
+                    // Do that after releasing _snarks so lookups and the UI stay live.
+                    routeCompletedLoaded();
                 } catch (RuntimeException e) {
                     _log.error("Error in the DirectoryMonitor", e);
                     ok = false;
@@ -2822,12 +3092,19 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         if (meta == null || storage == null)
             return;
         if (snark.getDownloaded() > 0) {
-            addMessageNoEscape(_t("Download finished: {0}", linkify(snark)));
-            dtgNotify(Log.INFO,
-                      _t("Download finished: {0}", snark.getBaseName()),
-                      "/i2psnark/" + linkify(snark));
-            updateStatus(snark);
+            try {
+                addMessageNoEscape(_t("Download finished: {0}", linkify(snark)));
+                dtgNotify(Log.INFO,
+                          _t("Download finished: {0}", snark.getBaseName()),
+                          "/i2psnark/" + linkify(snark));
+                updateStatus(snark);
+            } catch (RuntimeException e) {
+                _log.error("Error notifying download completion", e);
+            }
         }
+        // Completion runs on a peer thread, and the completion recheck is still
+        // unwinding. Stopping or moving here can deadlock or move open files.
+        enqueueRoute(snark);
     }
     
     /**
@@ -2868,7 +3145,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
             String name = storage.getBaseName();
             try {
                 // _snarks must use canonical
-                name = (new File(getDataDir(), storage.getBaseName() + ".torrent")).getCanonicalPath();
+                name = (new File(getTorrentStoreDir(), storage.getBaseName() + ".torrent")).getCanonicalPath();
                 // put the announce URLs in the file
                 List<String> announces = snark.getTrackerURLs();
                 if (announces != null)
@@ -2877,6 +3154,7 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                     locked_writeMetaInfo(meta, name, areFilesPublic());
                     // put it in the list under the new name
                     removeSnark(snark);
+                    snark.setTorrentFile(name);
                     putSnark(name, snark);
                 }
                 _magnets.remove(snark.getName());
@@ -3020,16 +3298,254 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
      *  @param shouldStart should we autostart the torrents
      *  @return success, false if an error adding any torrent.
      */
-    private boolean monitorTorrents(File dir, boolean shouldStart) {
+    /**
+     * Move completed data and the .torrent file when the optional folders are set.
+     * File handles are closed before the data move. A failed move leaves the
+     * source data and keeps the torrent on the list.
+     * Does not hold {@link #_snarks} while stopping, moving, or restarting.
+     */
+    private void routeCompleted(Snark snark) {
+        if (snark == null)
+            return;
+        synchronized (_routeLock) {
+            routeCompletedLocked(snark);
+        }
+    }
+
+    private void routeCompletedLocked(Snark snark) {
+        Storage storage = snark.getStorage();
+        MetaInfo meta = snark.getMetaInfo();
+        if (storage == null || meta == null || !storage.complete())
+            return;
+        synchronized (_snarks) {
+            if (_snarks.get(snark.getName()) != snark && getTorrentByInfoHash(snark.getInfoHash()) != snark)
+                return;
+        }
+        boolean movedData = false;
+        File completeDir = shouldMoveCompleted() ? usableDir(getCompleteDirPath(), false) : null;
+        if (shouldMoveCompleted() && completeDir == null)
+            addMessage(_t("Completed download was not moved because the completed-data folder is not usable."));
+        if (completeDir != null && !TorrentFolders.isInside(completeDir, storage.getBase())) {
+            boolean wasRunning = !snark.isStopped();
+            File source = storage.getBase();
+            boolean stoppedForMove = false;
+            try {
+                // The completion callback runs before the recheck releases storage.
+                waitForStorageIdle(storage);
+                // Stop first so peer threads release Windows file handles.
+                snark.stopTorrent();
+                stoppedForMove = true;
+                closeStorage(storage);
+                TorrentFolders.Result moved = moveWithRetry(storage, source, completeDir);
+                if (!moved.ok && (moved.destination == null || !moved.destination.exists())) {
+                    String detail = moved.message != null ? moved.message : "move failed";
+                    addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + detail);
+                    _log.error("Could not move completed download " + snark.getBaseName() + ": " + detail);
+                    return;
+                }
+                if (!moved.ok) {
+                    String detail = moved.message != null ? moved.message : "move failed";
+                    addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + detail);
+                    _log.error("Could not move completed download " + snark.getBaseName() + ": " + detail);
+                }
+                try {
+                    // Same Snark, new base. Re-adding used to leave the details page
+                    // pointing at the old data directory.
+                    storage.relocate(moved.destination);
+                } catch (IOException ioe) {
+                    try {
+                        storage.relocate(moved.destination);
+                    } catch (IOException ioe2) {
+                        addMessage(_t("Moved {0} but could not reopen it for seeding.", snark.getBaseName()) + ": " + ioe2.getMessage());
+                        _log.error("Could not reopen moved download " + snark.getBaseName(), ioe2);
+                        return;
+                    }
+                }
+                saveTorrentStatus(meta, storage.getBitField(), storage.getFilePriorities(), storage.getInOrder(),
+                                  storage.getBase(), storage.getPreserveFileNames(), snark.getUploaded(),
+                                  storage.getActivity(), !wasRunning);
+                movedData = true;
+                if (moved.ok)
+                    addMessage(_t("Moved completed download {0} to {1}", snark.getBaseName(), moved.destination.getAbsolutePath()));
+            } catch (RuntimeException e) {
+                _log.error("Error moving completed download " + snark.getBaseName(), e);
+                addMessage(_t("Could not move completed download {0}", snark.getBaseName()) + ": " + e.getMessage());
+                return;
+            } finally {
+                // A failed or denied move must not leave a previously running torrent stopped.
+                if (stoppedForMove && wasRunning && snark.isStopped()) {
+                    try { snark.startTorrent(); } catch (RuntimeException re) {}
+                }
+            }
+        }
+        File doneDir = usableDir(getTorrentDoneDirPath(), false);
+        if (doneDir == null) {
+            if (getTorrentDoneDirPath() != null && getTorrentDoneDirPath().trim().length() > 0) {
+                addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName())
+                           + ": completed .torrent folder is not usable: " + getTorrentDoneDirPath());
+                _log.error("Completed .torrent folder is not usable: " + getTorrentDoneDirPath());
+            }
+            return;
+        }
+        File torrentFile = new File(snark.getName());
+        if (!torrentFile.isFile()) {
+            addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName())
+                       + ": .torrent file is missing: " + torrentFile.getAbsolutePath());
+            _log.error("Torrent file missing, cannot move: " + torrentFile.getAbsolutePath());
+            return;
+        }
+        if (TorrentFolders.isInside(doneDir, torrentFile))
+            return;
+        try {
+            TorrentFolders.Result movedTorrent = TorrentFolders.moveInto(torrentFile, doneDir);
+            if (!movedTorrent.ok) {
+                addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName()) + ": " + movedTorrent.message);
+                _log.error("Could not move .torrent file for " + snark.getBaseName() + ": " + movedTorrent.message);
+                if (movedTorrent.destination == null || !movedTorrent.destination.isFile())
+                    return;
+            }
+            String newPath;
+            try {
+                newPath = movedTorrent.destination.getCanonicalPath();
+            } catch (IOException ioe) {
+                newPath = movedTorrent.destination.getAbsolutePath();
+            }
+            synchronized (_snarks) {
+                removeSnark(snark);
+                snark.setTorrentFile(newPath);
+                putSnark(newPath, snark);
+            }
+            addMessage(_t("Moved .torrent file for {0} to {1}", snark.getBaseName(), newPath));
+            if (movedData && _log.shouldLog(Log.INFO))
+                _log.info("Routed completed torrent " + snark.getBaseName());
+        } catch (RuntimeException e) {
+            _log.error("Error moving .torrent file for " + snark.getBaseName(), e);
+            addMessage(_t("Could not move .torrent file for {0}", snark.getBaseName()) + ": " + e.getMessage());
+        }
+    }
+
+    /** Wait until the completion recheck has closed the torrent files. */
+    private void waitForStorageIdle(Storage storage) {
+        long deadline = System.currentTimeMillis() + 120000;
+        while (storage.isChecking() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    private void closeStorage(Storage storage) {
+        try {
+            storage.close();
+        } catch (IOException ioe) {}
+    }
+
+    /**
+     * Close handles and retry the move. Windows can deny a same-drive rename
+     * while a peer, the UI, or an ACL check still has the file.
+     */
+    private TorrentFolders.Result moveWithRetry(Storage storage, File source, File destDir) {
+        TorrentFolders.Result moved = TorrentFolders.moveInto(source, destDir);
+        for (int attempt = 0; attempt < 4 && !moved.ok && source.exists(); attempt++) {
+            closeStorage(storage);
+            try {
+                Thread.sleep(150);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            moved = TorrentFolders.moveInto(source, destDir);
+        }
+        return moved;
+    }
+
+    /** Route a torrent that was just added, if it is already complete. */
+    private void routeAdded(String filename) {
+        if (filename == null)
+            return;
+        Snark snark = getTorrent(filename);
+        if (snark == null) {
+            try {
+                snark = getTorrent(new File(filename).getCanonicalPath());
+            } catch (IOException ioe) {}
+        }
+        if (snark != null)
+            routeCompleted(snark);
+    }
+
+    /** Route every loaded torrent that is complete and not yet in the destination folders. */
+    private void routeCompletedLoaded() {
+        List<Snark> loaded;
+        synchronized (_snarks) {
+            loaded = new ArrayList<Snark>(_snarks.values());
+        }
+        for (int i = 0; i < loaded.size(); i++)
+            routeCompleted(loaded.get(i));
+    }
+
+    private void enqueueRoute(Snark snark) {
+        if (snark == null)
+            return;
+        synchronized (_routeQueue) {
+            _routeQueue.add(snark);
+            _routeQueue.notifyAll();
+        }
+    }
+
+    /** Moves completed torrents off the peer thread that noticed completion. */
+    private class CompletionRouter implements Runnable {
+        public void run() {
+            while (_running) {
+                Snark snark = null;
+                synchronized (_routeQueue) {
+                    while (_running && _routeQueue.isEmpty()) {
+                        try {
+                            _routeQueue.wait(1000);
+                        } catch (InterruptedException ie) {
+                            if (!_running)
+                                return;
+                        }
+                    }
+                    if (!_routeQueue.isEmpty())
+                        snark = _routeQueue.remove(0);
+                }
+                if (snark == null)
+                    continue;
+                try {
+                    routeCompleted(snark);
+                } catch (Throwable t) {
+                    // Keep the router thread alive. An Error here must not stop later moves
+                    // or take down the webapp.
+                    _log.error("Error routing completed torrent", t);
+                }
+            }
+        }
+    }
+
+    private boolean monitorTorrents(boolean shouldStart) {
         boolean rv = true;
-        File files[] = dir.listFiles(new FileSuffixFilter(".torrent"));
+        List<File> dirs = TorrentFolders.watchDirs(getDataDir(),
+                usableDir(getTorrentDownloadDirPath(), false),
+                usableDir(getTorrentDoneDirPath(), false));
+        List<File> found = new ArrayList<File>();
+        for (int d = 0; d < dirs.size(); d++) {
+            File[] part = dirs.get(d).listFiles(new FileSuffixFilter(".torrent"));
+            if (part == null)
+                continue;
+            for (int i = 0; i < part.length; i++)
+                found.add(part[i]);
+        }
+        File files[] = found.toArray(new File[found.size()]);
         List<String> foundNames = new ArrayList<String>(0);
         if (files != null) {
             for (int i = 0; i < files.length; i++) {
                 try {
                     foundNames.add(files[i].getCanonicalPath());
                 } catch (IOException ioe) {
-                    _log.error("Error resolving '" + files[i] + "' in '" + dir, ioe);
+                    _log.error("Error resolving '" + files[i] + "'", ioe);
                 }
             }
             // sort so the initial startup goes in natural order, more or less
@@ -3044,6 +3560,8 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
         for (String name : foundNames) {
             if (existingNames.contains(name)) {
                 // already known.  noop
+            } else if (isRemovedTorrent(name)) {
+                // Remove stopped left this .torrent file on disk. Do not add it back.
             } else {
                 // Will call connect() in addTorrent() if enabled
                 //if (shouldStart && !_util.connect())
@@ -3053,6 +3571,11 @@ public class SnarkManager implements CompleteListener, ClientApp, DisconnectList
                     // don't let one bad torrent kill the whole loop
                     boolean ok = addTorrent(name, null, !shouldStart);
                     if (!ok) {
+                        if (torrentAlreadyLoaded(name)) {
+                            // Same info hash is already on the list under another path.
+                            // Leave this copy alone instead of renaming it to .BAD.
+                            continue;
+                        }
                         String msg = _t("Error: Could not add the torrent {0}", name);
                         addMessage(msg);
                         _log.error("Unable to add the torrent " + name);

@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
@@ -92,6 +93,8 @@ public class I2PSnarkServlet extends BasicServlet {
     private static final char HELLIP = '\u2026';
     private static final String SESSION_SNARK_NONCE1 = "__i2psnark.nonce1.queue__";
     private static final String SESSION_SNARK_NONCE2 = "__i2psnark.nonce2.queue__";
+    /** One-time confirmation for stop-seeding and remove-all. POST only. */
+    private static final String SESSION_BULK_CONFIRM = "__i2psnark.bulkConfirm";
     private static final int NONCE_QUEUE_SIZE = 10;
  
     public I2PSnarkServlet() {
@@ -141,24 +144,69 @@ public class I2PSnarkServlet extends BasicServlet {
             !pathInContext.startsWith("/") || pathInContext.length() == 0 ||
             pathInContext.equals("/index.html") || pathInContext.startsWith(WARBASE))
             return super.getResource(pathInContext);
-        // files in the i2psnark/ directory
-        // get top level
-        pathInContext = pathInContext.substring(1);
-        File top = new File(pathInContext);
-        File parent;
-        while ((parent = top.getParentFile()) != null) {
-            top = parent;
-        }
-        Snark snark = _manager.getTorrentByBaseName(top.getPath());
-        if (snark != null) {
+        // Resolve only through a registered torrent: its current Storage base
+        // or its current .torrent file. Do not fall back to the data directory,
+        // which is wrong after a completed download or .torrent file is moved.
+        java.util.ArrayList<TorrentResources.Registered> registered =
+            new java.util.ArrayList<TorrentResources.Registered>();
+        java.util.ArrayList<Snark> loaded = new java.util.ArrayList<Snark>(_manager.getTorrents());
+        for (Snark snark : loaded) {
             Storage storage = snark.getStorage();
-            if (storage != null) {
-                File sbase = storage.getBase();
-                String child = pathInContext.substring(top.getPath().length());
-                return new File(sbase, child);
-            }
+            File data = storage != null ? storage.getBase() : null;
+            File torrentFile = null;
+            String name = snark.getName();
+            if (name != null && name.toLowerCase(Locale.US).endsWith(".torrent"))
+                torrentFile = new File(name);
+            // Details URLs use the filtered storage base name. Also accept the
+            // metainfo name when it differs, so a preserved or filtered name still resolves.
+            String baseName = storage != null ? storage.getBaseName() : snark.getBaseName();
+            String metaName = snark.getMetaInfo() != null ? snark.getMetaInfo().getName() : baseName;
+            registered.add(new TorrentResources.Registered(baseName, metaName, data, torrentFile));
         }
-        return new File(_resourceBase, pathInContext);
+        File resolved = TorrentResources.resolve(pathInContext, registered);
+        if (resolved != null)
+            return resolved;
+        // Magnets and fetches have no storage yet. The details page only needs a
+        // non-null resource so it can look the torrent up by base name.
+        if (TorrentResources.isRegisteredDetails(pathInContext, registered))
+            return new File("");
+        return null;
+    }
+
+    /** True when the details URL names a torrent that is currently loaded. */
+    private boolean detailsTorrentKnown(String pathInContext) {
+        String path = TorrentResources.decodePath(pathInContext);
+        if (path == null || !path.startsWith("/") || TorrentResources.hasDotDotSegment(path))
+            return false;
+        String rel = path.substring(1);
+        if (rel.endsWith("/"))
+            rel = rel.substring(0, rel.length() - 1);
+        int slash = rel.indexOf('/');
+        String top = slash >= 0 ? rel.substring(0, slash) : rel;
+        return findTorrentForDetails(top) != null;
+    }
+
+    /**
+     * Look up a torrent by the name used in a details URL.
+     * The list link uses the filtered storage base name. The raw metainfo name
+     * is accepted too when filtering changed it.
+     */
+    private Snark findTorrentForDetails(String torrentName) {
+        if (torrentName == null || torrentName.length() == 0)
+            return null;
+        String decoded = TorrentResources.decodePath(torrentName);
+        Snark snark = _manager.getTorrentByBaseName(decoded);
+        if (snark != null)
+            return snark;
+        if (!decoded.equals(torrentName)) {
+            snark = _manager.getTorrentByBaseName(torrentName);
+            if (snark != null)
+                return snark;
+        }
+        String filtered = Storage.filterName(decoded);
+        if (!filtered.equals(decoded))
+            return _manager.getTorrentByBaseName(filtered);
+        return null;
     }
 
     /**
@@ -207,7 +255,11 @@ public class I2PSnarkServlet extends BasicServlet {
         // since we are not overriding handle*(), do this here
         String method = req.getMethod();
         // this is the part after /i2psnark
-        String path = req.getServletPath();
+        // Mapping "/" puts the decoded path in servletPath. Mapping "/*" leaves
+        // servletPath empty and puts the path in pathInfo. Use both.
+        String path = addPaths(req.getServletPath(), req.getPathInfo());
+        if (path == null || path.length() == 0)
+            path = "/";
 
         // in-war icons etc.
         if (path != null && path.startsWith(WARBASE)) {
@@ -232,13 +284,21 @@ public class I2PSnarkServlet extends BasicServlet {
             PrintWriter out = resp.getWriter();
             //if (_log.shouldLog(Log.DEBUG))
             //    _manager.addMessage((_context.clock().now() / 1000) + " xhr1 p=" + req.getParameter("p"));
-            String xnonce = getNonce(req.getSession(), true);
-            writeMessages(out, false, peerString, xnonce);
-            boolean canWrite;
-            synchronized(this) {
-                canWrite = _resourceBase.canWrite();
+            // A failed refresh is shown by the page as "Router is down", even when
+            // the router and torrents are still running. Keep this response successful
+            // if a completion move races with the refresh.
+            try {
+                String xnonce = getNonce(req.getSession(), true);
+                writeMessages(out, false, peerString, xnonce);
+                boolean canWrite;
+                synchronized(this) {
+                    canWrite = _resourceBase.canWrite();
+                }
+                writeTorrents(out, req, canWrite, xnonce);
+            } catch (Throwable t) {
+                _log.error("Torrent list refresh failed", t);
+                out.write("<div class=\"snarkMessages\">Torrent list refresh failed. The router is still running.</div>");
             }
-            writeTorrents(out, req, canWrite, xnonce);
             return;
         }
 
@@ -249,10 +309,11 @@ public class I2PSnarkServlet extends BasicServlet {
             if (path.endsWith("/")) {
                 // Listing of a torrent (torrent detail page)
                 // bypass the horrid Resource.getListHTML()
-                String pathInfo = req.getPathInfo();
-                String pathInContext = addPaths(path, pathInfo);
+                String pathInContext = path;
                 File resource = getResource(pathInContext);
-                if (resource == null) {
+                // A registered torrent still gets its details page when the data
+                // path is not on disk yet. getListHTML looks the torrent up itself.
+                if (resource == null && !detailsTorrentKnown(pathInContext)) {
                     resp.sendError(404);
                 } else if (req.getParameter("playlist") != null) {
                     String base = addPaths(req.getRequestURI(), "/");
@@ -515,6 +576,7 @@ public class I2PSnarkServlet extends BasicServlet {
         String peerParam = req.getParameter("p");
         String stParam = req.getParameter("st");
 
+        writeBulkConfirm(out, req);
         List<Snark> snarks = getSortedSnarks(req);
         boolean isForm = _manager.util().connected() || !snarks.isEmpty();
         if (isForm) {
@@ -724,49 +786,14 @@ public class I2PSnarkServlet extends BasicServlet {
         }
         out.write("</th>\n<th class=\"snarkTorrentAction\" align=\"center\">");
 
-        if (_manager.isStopping()) {
-            out.write("&nbsp;");
-        } else if (_manager.util().connected()) {
-            if (isDegraded)
-                out.write("<a href=\"" + _contextPath + "/?action=StopAll&amp;nonce=" + xnonce + "\"><img title=\"");
-            else {
-                // http://www.onenaught.com/posts/382/firefox-4-change-input-type-image-only-submits-x-and-y-not-name
-                //out.write("<input type=\"image\" name=\"action\" value=\"StopAll\" title=\"");
-                out.write("<input type=\"image\" name=\"action_StopAll\" value=\"foo\" title=\"");
-            }
-            out.write(_t("Stop all torrents and the I2P tunnel"));
-            out.write("\" src=\"" + _imgPath + "stop_all.png\" alt=\"");
-            out.write(_t("Stop All"));
-            out.write("\">");
-            if (isDegraded)
-                out.write("</a>");
-            for (Snark s : snarks) {
-                if (s.isStopped()) {
-                    // show startall too
-                    if (isDegraded)
-                        out.write("<a href=\"" + _contextPath + "/?action=StartAll&amp;nonce=" + xnonce + "\"><img title=\"");
-                    else
-                        out.write("<input type=\"image\" name=\"action_StartAll\" value=\"foo\" title=\"");
-                    out.write(_t("Start all stopped torrents"));
-                    out.write("\" src=\"" + _imgPath + "start_all.png\" alt=\"");
-                    out.write(_t("Start All"));
-                    out.write("\">");
-                    if (isDegraded)
-                        out.write("</a>");
-                    break;
-                }
-            }
-        } else if ((!_manager.util().isConnecting()) && !snarks.isEmpty()) {
-            if (isDegraded)
-                out.write("<a href=\"" + _contextPath + "/?action=StartAll&amp;nonce=" + xnonce + "\"><img title=\"");
-            else
-                out.write("<input type=\"image\" name=\"action_StartAll\" value=\"foo\" title=\"");
-            out.write(_t("Start all torrents and the I2P tunnel"));
-            out.write("\" src=\"" + _imgPath + "start_all.png\" alt=\"");
-            out.write(_t("Start All"));
-            out.write("\">");
-            if (isDegraded)
-                out.write("</a>");
+        // Do not hide the header while Stop all is closing the tunnel, or while
+        // a torrent add is still connecting. Those states used to blank this cell.
+        boolean torrentsLoaded = !_manager.getTorrents().isEmpty();
+        if (BulkTorrentActions.showHeaderToolbar(_manager.util().connected(),
+                                                 _manager.util().isConnecting(),
+                                                 _manager.isStopping(),
+                                                 torrentsLoaded)) {
+            writeHeaderToolbar(out, _manager.util().connected());
         } else {
             out.write("&nbsp;");
         }
@@ -779,7 +806,13 @@ public class I2PSnarkServlet extends BasicServlet {
             Snark snark = snarks.get(i);
             boolean showPeers = showDebug || "1".equals(peerParam) || Base64.encode(snark.getInfoHash()).equals(peerParam);
             boolean hide = i < start || i >= start + pageSize;
-            displaySnark(out, req, snark, uri, i, stats, showPeers, isDegraded, noThinsp, showDebug, hide, isRatSort, canWrite, xnonce);
+            try {
+                displaySnark(out, req, snark, uri, i, stats, showPeers, isDegraded, noThinsp, showDebug, hide, isRatSort, canWrite, xnonce);
+            } catch (Throwable t) {
+                // One torrent changing state during a completion move must not fail
+                // the whole refresh. The page treats a failed refresh as "Router is down".
+                _log.error("Unable to display torrent", t);
+            }
         }
 
         if (total == 0) {
@@ -1142,6 +1175,11 @@ public class I2PSnarkServlet extends BasicServlet {
                 _manager.addMessage(_t("No write permissions for data directory") + ": " + dd);
                 return;
             }
+            File torrentDir = _manager.getTorrentStoreDir();
+            if (!torrentDir.canWrite()) {
+                _manager.addMessage(_t("No write permissions for data directory") + ": " + torrentDir);
+                return;
+            }
             String contentType = req.getContentType();
             RequestWrapper reqw = new RequestWrapper(req);
             String newURL = reqw.getParameter("nofilter_newURL");
@@ -1149,11 +1187,11 @@ public class I2PSnarkServlet extends BasicServlet {
             if (newFile != null && newFile.trim().length() > 0) {
                 if (!newFile.endsWith(".torrent"))
                     newFile += ".torrent";
-                File local = new File(dd, newFile);
+                File local = new File(torrentDir, newFile);
                 String newFile2 = Storage.filterName(newFile);
                 File local2;
                 if (!newFile.equals(newFile2)) {
-                    local2 = new File(dd, newFile2);
+                    local2 = new File(torrentDir, newFile2);
                 } else {
                     local2 = null;
                 }
@@ -1302,7 +1340,7 @@ public class I2PSnarkServlet extends BasicServlet {
                             // check for dup file name
                             String originalName = Storage.filterName(name);
                             name = originalName + ".torrent";
-                            File torrentFile = new File(dd, name);
+                            File torrentFile = new File(torrentDir, name);
                             String canonical = torrentFile.getCanonicalPath();
                             if (torrentFile.exists()) {
                                 if (_manager.getTorrent(canonical) != null)
@@ -1500,10 +1538,15 @@ public class I2PSnarkServlet extends BasicServlet {
             // commentsName is filtered in SnarkManager.updateConfig()
             String commentsName = req.getParameter("nofilter_commentsName");
             boolean collapsePanels = req.getParameter("collapsePanels") != null;
+            boolean moveCompleted = req.getParameter("moveCompleted") != null;
+            String completeDir = req.getParameter("nofilter_completeDir");
+            String torrentDownloadDir = req.getParameter("nofilter_torrentDownloadDir");
+            String torrentDoneDir = req.getParameter("nofilter_torrentDoneDir");
             _manager.updateConfig(dataDir, filesPublic, autoStart, smartSort, refreshDel, startupDel, pageSize,
                                   seedPct, eepHost, eepPort, i2cpHost, i2cpPort, i2cpOpts,
                                   upLimit, upBW, downBW, useOpenTrackers, useDHT, theme,
                                   lang, ratings, comments, commentsName, collapsePanels);
+            _manager.updateFolderConfig(moveCompleted, completeDir, torrentDownloadDir, torrentDoneDir);
             // update servlet
             try {
                 setResourceBase(_manager.getDataDir());
@@ -1616,7 +1659,7 @@ public class I2PSnarkServlet extends BasicServlet {
                         Storage s = new Storage(_manager.util(), baseFile, announceURL, announceList, null, isPrivate, null);
                         s.close(); // close the files... maybe need a way to pass this Storage to addTorrent rather than starting over
                         MetaInfo info = s.getMetaInfo();
-                        File torrentFile = new File(_manager.getDataDir(), s.getBaseName() + ".torrent");
+                        File torrentFile = new File(_manager.getTorrentStoreDir(), s.getBaseName() + ".torrent");
                         // FIXME is the storage going to stay around thanks to the info reference?
                         // now add it, but don't automatically start it
                         boolean ok = _manager.addTorrent(info, s.getBitField(), torrentFile.getAbsolutePath(), baseFile, true);
@@ -1635,6 +1678,10 @@ public class I2PSnarkServlet extends BasicServlet {
             } else {
                 _manager.addMessage(_t("Error creating torrent - you must enter a file or directory"));
             }
+        } else if (BulkTorrentActions.ACTION_STOP.equals(action)
+                || BulkTorrentActions.ACTION_REMOVE.equals(action)
+                || BulkTorrentActions.ACTION_CANCEL.equals(action)) {
+            handleBulk(req, action);
         } else if ("StopAll".equals(action)) {
             String search = req.getParameter("nf_s");
             if (search != null && search.length() > 0) {
@@ -1882,7 +1929,7 @@ public class I2PSnarkServlet extends BasicServlet {
 
         MetaInfo meta = snark.getMetaInfo();
         String b64 = Base64.encode(snark.getInfoHash());
-        String b64Short = b64.substring(0, 6);
+        String b64Short = b64.length() >= 6 ? b64.substring(0, 6) : b64;
         // isValid means isNotMagnet
         boolean isValid = meta != null;
         boolean isMultiFile = isValid && meta.getFiles() != null;
@@ -2597,7 +2644,7 @@ public class I2PSnarkServlet extends BasicServlet {
         out.write("\"></td></tr>\n");
 
         out.write("<tr><td>&nbsp;<td><span class=\"snarkAddInfo\">");
-        File dir = _manager.getDataDir();
+        File dir = _manager.getTorrentStoreDir();
         out.write(_t("You can also copy .torrent files to: {0}.", "<code>" + dir.getAbsolutePath() + "</code>"));
         out.write(' ');
         out.write(_t("Removing a .torrent will cause it to stop."));
@@ -2717,6 +2764,31 @@ public class I2PSnarkServlet extends BasicServlet {
         out.write(_t("Directory where torrents and downloaded/shared files are stored"));
         out.write("\" value=\"" +
                   DataHelper.escapeHTML(dataDir) + "\" spellcheck=\"false\"></td>\n" +
+
+                  "<tr><td><label for=\"moveCompleted\">");
+        out.write(_t("Move completed torrents to a new folder"));
+        out.write(":</label><td colspan=\"2\"><input type=\"checkbox\" class=\"optbox\" name=\"moveCompleted\" id=\"moveCompleted\" value=\"true\" "
+                  + (_manager.shouldMoveCompleted() ? "checked " : "")
+                  + "title=\"");
+        out.write(_t("When a download finishes, move its files to the completed-data folder and keep seeding from there"));
+        out.write("\" > <input name=\"nofilter_completeDir\" size=\"60\" value=\""
+                  + DataHelper.escapeHTML(_manager.getCompleteDirPath()) + "\" spellcheck=\"false\"></td>\n" +
+
+                  "<tr><td>");
+        out.write(_t("Downloading .torrent folder"));
+        out.write(":<td colspan=\"2\"><input name=\"nofilter_torrentDownloadDir\" size=\"80\" value=\""
+                  + DataHelper.escapeHTML(_manager.getTorrentDownloadDirPath()) + "\" spellcheck=\"false\""
+                  + " title=\"");
+        out.write(_t("Folder watched for new .torrent files. Leave blank to keep .torrent files in the data directory."));
+        out.write("\"></td>\n" +
+
+                  "<tr><td>");
+        out.write(_t("Completed .torrent folder"));
+        out.write(":<td colspan=\"2\"><input name=\"nofilter_torrentDoneDir\" size=\"80\" value=\""
+                  + DataHelper.escapeHTML(_manager.getTorrentDoneDirPath()) + "\" spellcheck=\"false\""
+                  + " title=\"");
+        out.write(_t("When a torrent finishes, move its .torrent file here. Leave blank to leave the .torrent file where it is."));
+        out.write("\"></td>\n" +
 
                   "<tr><td><label for=\"filesPublic\">");
         out.write(_t("Files readable by all"));
@@ -3346,7 +3418,7 @@ public class I2PSnarkServlet extends BasicServlet {
             torrentName = title;
             pathInTorrent = "/";
         }
-        Snark snark = _manager.getTorrentByBaseName(torrentName);
+        Snark snark = findTorrentForDetails(torrentName);
 
         if (snark != null && postParams != null) {
             // caller must P-R-G
@@ -3392,6 +3464,8 @@ public class I2PSnarkServlet extends BasicServlet {
                     r = sbase;
                 else
                     r = new File(sbase, pathInTorrent);
+                if (!TorrentResources.inside(sbase, r))
+                    r = new File("");
             } else {
                 // magnet, dummy
                 r = new File("");
@@ -4366,7 +4440,7 @@ public class I2PSnarkServlet extends BasicServlet {
             torrentName = title;
             pathInTorrent = "/";
         }
-        Snark snark = _manager.getTorrentByBaseName(torrentName);
+        Snark snark = findTorrentForDetails(torrentName);
         if (snark == null)
             return null;
         Storage storage = snark.getStorage();
@@ -4378,6 +4452,8 @@ public class I2PSnarkServlet extends BasicServlet {
             r = sbase;
         else
             r = new File(sbase, pathInTorrent);
+        if (!TorrentResources.inside(sbase, r))
+            return null;
         if (!r.isDirectory())
             return null;
         File[] ls = r.listFiles();
@@ -5149,6 +5225,153 @@ public class I2PSnarkServlet extends BasicServlet {
                 return false;
         }
         return true;
+    }
+
+    /**
+     *  Header actions, in order: Start all, Stop all, Stop all seeding,
+     *  Remove stopped. Text buttons, POST only. All four stay rendered
+     *  while connecting, stopping, or disconnected with torrents loaded.
+     *  @param connected true when the I2P tunnel is up
+     *  @since 2.14.1 custom build
+     */
+    private void writeHeaderToolbar(PrintWriter out, boolean connected) {
+        String startTip = connected
+            ? _t("Start all stopped torrents")
+            : _t("Start all torrents and the I2P tunnel");
+        out.write(BulkTorrentActions.toolbarButton("StartAll", _t("Start all"), startTip));
+        out.write(BulkTorrentActions.toolbarButton("StopAll", _t("Stop all"),
+            _t("Stop all torrents and the I2P tunnel")));
+        out.write(BulkTorrentActions.toolbarButton(BulkTorrentActions.ACTION_STOP,
+            _t("Stop all seeding"),
+            _t("Stop all seeding torrents. Only running completed torrents are stopped. Incomplete downloads keep running. Downloaded files are not deleted. Asks for confirmation.")));
+        out.write(BulkTorrentActions.toolbarButton(BulkTorrentActions.ACTION_REMOVE,
+            _t("Remove stopped"),
+            _t("Remove stopped and completed torrents from the list. Stopped downloads and stopped finished torrents, including those shown as Complete, are removed. Running, seeding, downloading, stalled, rechecking, starting, and allocating torrents are left alone. Magnets and torrent fetches are left alone. Downloaded files, partial data directories, and .torrent files are not deleted. Asks for confirmation.")));
+    }
+
+    /**
+     *  Separate POST form so the confirmation token is not submitted by the toolbar buttons.
+     *  @since 2.14.1 custom build
+     */
+    private void writeBulkConfirm(PrintWriter out, HttpServletRequest req) {
+        HttpSession session = req.getSession(false);
+        if (session == null)
+            return;
+        String stored = (String) session.getAttribute(SESSION_BULK_CONFIRM);
+        BulkTorrentActions.Pending pending = BulkTorrentActions.parsePending(stored);
+        if (pending == null)
+            return;
+        List<BulkTorrentActions.Entry> entries = snapshotEntries();
+        int count = BulkTorrentActions.ACTION_STOP.equals(pending.action)
+            ? BulkTorrentActions.countSeeding(entries)
+            : BulkTorrentActions.countRemovableStopped(entries);
+        String explanation = BulkTorrentActions.ACTION_STOP.equals(pending.action)
+            ? _t(BulkTorrentActions.MSG_NEED_STOP, Integer.valueOf(count))
+            : _t(BulkTorrentActions.MSG_NEED_REMOVE, Integer.valueOf(count));
+        String nonce = getNonce(session, true);
+        out.write(BulkTorrentActions.confirmForm(pending.action, pending.token, nonce, explanation,
+                                                 _t("Confirm"), _t("Cancel")));
+    }
+
+    /**
+     *  POST only. A missing or wrong confirmation token does not stop or delete anything.
+     *  Remove drops the list entry and saved status. The .torrent file and the
+     *  downloaded files stay on disk, and the folder scan does not add the torrent back.
+     *  @since 2.14.1 custom build
+     */
+    private void handleBulk(HttpServletRequest req, String action) {
+        HttpSession session = req.getSession(false);
+        String stored = session != null ? (String) session.getAttribute(SESSION_BULK_CONFIRM) : null;
+        final Map<String, Snark> byId = new HashMap<String, Snark>();
+        List<BulkTorrentActions.Entry> entries = new ArrayList<BulkTorrentActions.Entry>();
+        for (Snark snark : _manager.getTorrents()) {
+            BulkTorrentActions.Entry entry = toBulkEntry(snark);
+            byId.put(entry.id, snark);
+            entries.add(entry);
+        }
+        String token = Long.toString(_context.random().nextLong() & Long.MAX_VALUE);
+        BulkTorrentActions.Outcome outcome = BulkTorrentActions.dispatch(
+            req.getMethod(), action, entries, stored, req.getParameter("confirm"), token,
+            new BulkTorrentActions.Stopper() {
+                public void stopLeavingOnList(BulkTorrentActions.Entry entry) {
+                    Snark snark = byId.get(entry.id);
+                    if (snark == null)
+                        throw new IllegalStateException(BulkTorrentActions.REASON_NOT_FOUND);
+                    // false: stay on the list, do not remove the .torrent or the data files
+                    _manager.stopTorrent(snark, false);
+                }
+            },
+            new BulkTorrentActions.Remover() {
+                public void removeFromList(BulkTorrentActions.Entry entry) {
+                    Snark snark = byId.get(entry.id);
+                    if (snark == null)
+                        throw new IllegalStateException(BulkTorrentActions.REASON_NOT_FOUND);
+                    if (entry.fetchOrMagnet)
+                        _manager.deleteMagnet(snark);
+                    else
+                        // Drops the list entry and saved status. Keeps the .torrent file and the data.
+                        _manager.removeTorrentKeepingFiles(snark);
+                }
+            },
+            new BulkTorrentActions.FileDeleter() {
+                public boolean delete(File file) {
+                    return file.delete();
+                }
+            },
+            new BulkTorrentActions.StillStopped() {
+                public boolean isExplicitlyStopped(BulkTorrentActions.Entry entry) {
+                    Snark snark = byId.get(entry.id);
+                    if (snark == null || snark instanceof FetchAndAdd)
+                        return false;
+                    if (snark.getMetaInfo() == null)
+                        return false;
+                    // isStopped() is the stopped flag. Stalled, seeding, and
+                    // downloading are running, so isStopped() is false.
+                    // A stopped finished torrent is shown as Complete and is removable.
+                    // Starting keeps the flag true until startup finishes.
+                    if (!snark.isStopped() || snark.isStarting() || snark.isChecking() || snark.isAllocating())
+                        return false;
+                    return true;
+                }
+            });
+        if (session != null) {
+            if (outcome.pendingToStore != null)
+                session.setAttribute(SESSION_BULK_CONFIRM, outcome.pendingToStore);
+            else if (outcome.clearPending)
+                session.removeAttribute(SESSION_BULK_CONFIRM);
+        }
+        if (outcome.count >= 0)
+            _manager.addMessage(_t(outcome.messageKey, Integer.valueOf(outcome.count)));
+        else
+            _manager.addMessage(_t(outcome.messageKey));
+        for (BulkTorrentActions.Failure failure : outcome.failures) {
+            _manager.addMessage(_t("Could not update torrent {0}", failure.name) + ": " + _t(failure.reason));
+        }
+    }
+
+    /** @since 2.14.1 custom build */
+    private List<BulkTorrentActions.Entry> snapshotEntries() {
+        List<BulkTorrentActions.Entry> entries = new ArrayList<BulkTorrentActions.Entry>();
+        for (Snark snark : _manager.getTorrents())
+            entries.add(toBulkEntry(snark));
+        return entries;
+    }
+
+    /** @since 2.14.1 custom build */
+    private static BulkTorrentActions.Entry toBulkEntry(Snark snark) {
+        boolean fetch = snark instanceof FetchAndAdd;
+        MetaInfo meta = snark.getMetaInfo();
+        Storage storage = snark.getStorage();
+        boolean magnet = fetch || meta == null;
+        File metadata = magnet ? null : new File(snark.getName());
+        File payload = (!fetch && storage != null) ? storage.getBase() : null;
+        String id = snark.getName();
+        if (id == null || id.length() == 0)
+            id = snark.getBaseName();
+        return new BulkTorrentActions.Entry(id, snark.getBaseName(), snark.isStopped(), snark.isChecking(),
+                                            meta != null && !fetch, magnet,
+                                            storage != null && !fetch && storage.complete(),
+                                            metadata, payload, snark.isStarting(), snark.isAllocating());
     }
 
     /**
